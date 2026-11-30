@@ -42,6 +42,11 @@ from dataclasses import dataclass, asdict
 # Constantes do Protocolo
 SYNC_BYTE = 0xA5
 FRAME_SIZE = 7
+# Frame MÍNIMO aditivo (0xA6, 16 bytes): protocolo + tempos medidos (TL/TG) + sequência +
+# distância + ID do módulo. Coexiste com o 7B (0xA5) — nada é removido. Marca distinta para
+# o parser desmultiplexar os dois sem ambiguidade.
+MINI_SYNC_BYTE = 0xA6
+MINI_FRAME_SIZE = 16
 NOMINAL_CADENCE_US = 1825     # ~547.95 Hz (cadência nominal física Master DW3000)
 INVALID_DIST_SENTINEL = -32768 # Valor sentinel para medição inválida (0x8000)
 MIN_PHYSICAL_DIST_M = -20.0    # Limite físico inferior aceitável (m)
@@ -67,6 +72,112 @@ class BinaryTdoaFrame:
         d = asdict(self)
         d['raw_hex'] = self.raw_bytes.hex().upper()
         return d
+
+
+@dataclass
+class BinaryMiniFrame:
+    """
+    Frame MÍNIMO aditivo (0xA6, 16 bytes) — só o essencial pedido:
+    protocolo, tempos medidos (TL/TG), sequência, distância e ID do módulo.
+    Layout little-endian:
+        [0]     SYNC          0xA6
+        [1]     module_id     uint8  (0x01..0x06)
+        [2]     flags         uint8  (bit0 valid, bit1 sync_ok, bit2 is_twr)
+        [3-4]   seq16         uint16
+        [5-6]   dist_mm       int16
+        [7-10]  tl_us         uint32  (tempo LOCAL de hardware, µs)
+        [11-14] tg_us         uint32  (tempo GLOBAL de hardware, µs)
+        [15]    chk           uint8   (XOR dos bytes 0..14)
+    """
+    module_id: int
+    flags: int
+    is_valid_dist: bool
+    sync_ok: bool
+    is_twr: bool
+    seq16: int
+    dist_mm: int
+    dist_m: Optional[float]
+    tl_us: int
+    tg_us: int
+    checksum: int
+    raw_bytes: bytes
+
+    def to_dict(self) -> Dict[str, Any]:
+        d = asdict(self)
+        d['raw_hex'] = self.raw_bytes.hex().upper()
+        d['protocol'] = 'TWR' if self.is_twr else 'TDoA'
+        return d
+
+
+def _mini_checksum(data: bytes) -> int:
+    """XOR dos primeiros 15 bytes do frame mínimo (Byte 0 a Byte 14)."""
+    if len(data) < 15:
+        raise ValueError(f"Dados insuficientes para checksum mini ({len(data)} < 15)")
+    chk = 0
+    for b in data[:15]:
+        chk ^= b
+    return chk
+
+
+def encode_binary_mini_frame(module_id: int, seq: int, dist_m: Optional[float],
+                             tl_us: int, tg_us: int, is_valid_dist: bool = True,
+                             sync_ok: bool = True, is_twr: bool = False) -> bytes:
+    """Codifica o frame mínimo de 16 bytes (0xA6) conforme a spec."""
+    buf = bytearray(MINI_FRAME_SIZE)
+    buf[0] = MINI_SYNC_BYTE
+    buf[1] = int(module_id) & 0xFF
+
+    flags = 0
+    if sync_ok:
+        flags |= 0x02
+    if is_twr:
+        flags |= 0x04
+    if (dist_m is not None and is_valid_dist and
+            MIN_PHYSICAL_DIST_M <= dist_m <= MAX_PHYSICAL_DIST_M and
+            not math.isnan(dist_m) and not math.isinf(dist_m)):
+        dist_mm = max(-32767, min(32767, int(round(dist_m * 1000.0))))
+        flags |= 0x01
+    else:
+        dist_mm = INVALID_DIST_SENTINEL
+    buf[2] = flags & 0xFF
+
+    seq16 = int(seq) & 0xFFFF
+    buf[3] = seq16 & 0xFF
+    buf[4] = (seq16 >> 8) & 0xFF
+    struct.pack_into("<h", buf, 5, dist_mm)
+    struct.pack_into("<I", buf, 7, int(tl_us) & 0xFFFFFFFF)
+    struct.pack_into("<I", buf, 11, int(tg_us) & 0xFFFFFFFF)
+    buf[15] = _mini_checksum(buf)
+    return bytes(buf)
+
+
+def decode_binary_mini_frame(frame: bytes) -> Optional[BinaryMiniFrame]:
+    """Descodifica um frame mínimo de 16 bytes (0xA6). None se inválido."""
+    if len(frame) != MINI_FRAME_SIZE or frame[0] != MINI_SYNC_BYTE:
+        return None
+    if frame[15] != _mini_checksum(frame):
+        return None
+
+    module_id = frame[1]
+    flags = frame[2]
+    is_valid_dist = bool(flags & 0x01)
+    sync_ok = bool(flags & 0x02)
+    is_twr = bool(flags & 0x04)
+    seq16 = frame[3] | (frame[4] << 8)
+    dist_mm = struct.unpack_from("<h", frame, 5)[0]
+    tl_us = struct.unpack_from("<I", frame, 7)[0]
+    tg_us = struct.unpack_from("<I", frame, 11)[0]
+
+    dist_m: Optional[float] = None
+    if is_valid_dist and dist_mm != INVALID_DIST_SENTINEL:
+        dist_m = round(dist_mm / 1000.0, 4)
+
+    return BinaryMiniFrame(
+        module_id=module_id, flags=flags, is_valid_dist=is_valid_dist,
+        sync_ok=sync_ok, is_twr=is_twr, seq16=seq16, dist_mm=dist_mm,
+        dist_m=dist_m, tl_us=tl_us, tg_us=tg_us, checksum=frame[15],
+        raw_bytes=bytes(frame),
+    )
 
 
 def compute_checksum(data: bytes) -> int:
@@ -348,6 +459,13 @@ class BinaryStreamParser:
         self.buffer = bytearray()
         self.unwrapper = SequenceUnwrapper()
         self.ts_reconstructor = PhysicalTimestampReconstructor()
+        # Contadores de saúde do stream (localização de perda PC/driver vs. upstream).
+        # Um 0xA5 que falha o checksum significa que o limite de frame se partiu — sintoma
+        # direto de bytes perdidos/corrompidos no caminho UART/USB/driver (lado PC), não RF.
+        self.frames_ok = 0           # frames 7B com checksum válido
+        self.mini_frames_ok = 0      # frames mínimos 16B (0xA6) com checksum válido
+        self.csum_resyncs = 0        # nº de ressincronizações por checksum inválido num 0xA5/0xA6
+        self.resync_bytes = 0        # bytes descartados durante ressincronização binária
 
     def feed(self, chunk: bytes) -> Generator[Tuple[str, Any], None, None]:
         """
@@ -377,26 +495,51 @@ class BinaryStreamParser:
                     full_seq = self.unwrapper.unwrap(seq16)
                     frame_obj = decode_binary_tdoa_frame(frame_raw, full_seq_override=full_seq)
                     if frame_obj:
+                        self.frames_ok += 1
                         yield ('binary', frame_obj)
                     continue
                 else:
-                    # Checksum inválido: avança 1 byte para ressincronizar
+                    # Checksum inválido num 0xA5: o limite de frame partiu-se (perda/corrupção
+                    # de bytes no caminho UART/USB/driver). Avança 1 byte para ressincronizar
+                    # e contabiliza como sinal de perda do lado PC.
+                    self.csum_resyncs += 1
+                    self.resync_bytes += 1
                     del self.buffer[:1]
                     continue
 
-            # Processamento de texto ASCII: procurar delimitador de fim de linha ou próximo prefixo 0xA5
+            if self.buffer[0] == MINI_SYNC_BYTE:
+                if len(self.buffer) < MINI_FRAME_SIZE:
+                    break  # Aguarda bytes adicionais para completar o frame mínimo
+                frame_raw = bytes(self.buffer[:MINI_FRAME_SIZE])
+                mini = decode_binary_mini_frame(frame_raw)
+                if mini is not None:
+                    del self.buffer[:MINI_FRAME_SIZE]
+                    self.mini_frames_ok += 1
+                    yield ('mini', mini)
+                    continue
+                else:
+                    # Checksum inválido num 0xA6: limite de frame partido → ressincroniza 1 byte.
+                    self.csum_resyncs += 1
+                    self.resync_bytes += 1
+                    del self.buffer[:1]
+                    continue
+
+            # Processamento de texto ASCII: procurar fim de linha ou próximo sync (0xA5 ou 0xA6)
             next_a5 = self.buffer.find(b"\xA5")
+            next_a6 = self.buffer.find(b"\xA6")
+            _syncs = [i for i in (next_a5, next_a6) if i != -1]
+            next_sync = min(_syncs) if _syncs else -1
             next_nl = self.buffer.find(b"\n")
 
-            if next_nl != -1 and (next_a5 == -1 or next_nl < next_a5):
+            if next_nl != -1 and (next_sync == -1 or next_nl < next_sync):
                 line_bytes = bytes(self.buffer[:next_nl])
                 del self.buffer[:next_nl + 1]
                 line = line_bytes.decode("utf-8", errors="replace").rstrip("\r\n")
                 if line:
                     yield ('ascii', line)
-            elif next_a5 != -1:
-                line_bytes = bytes(self.buffer[:next_a5])
-                del self.buffer[:next_a5]
+            elif next_sync != -1:
+                line_bytes = bytes(self.buffer[:next_sync])
+                del self.buffer[:next_sync]
                 line = line_bytes.decode("utf-8", errors="replace").rstrip("\r\n")
                 if line:
                     yield ('ascii', line)

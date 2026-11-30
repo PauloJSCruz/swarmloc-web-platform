@@ -37,6 +37,7 @@ import datetime
 import math
 import socket
 import threading
+import queue
 import http.server
 import urllib.parse
 import subprocess
@@ -102,6 +103,18 @@ except ImportError:
         PhysicalTimestampReconstructor,
         SwarmTimelineReconstructor,
     )
+
+# Módulo de Captura Silenciosa da UART (gravação crua + reprodução fiel)
+try:
+    from raw_capture import RawUartCapture, list_captures as list_raw_captures, summarize as summarize_capture, CAPTURE_EXT
+except ImportError:
+    try:
+        from python.raw_capture import RawUartCapture, list_captures as list_raw_captures, summarize as summarize_capture, CAPTURE_EXT
+    except ImportError:
+        RawUartCapture = None
+        list_raw_captures = None
+        summarize_capture = None
+        CAPTURE_EXT = ".swraw"
 
 # Importar validador de integridade e checksum FNV-1a
 try:
@@ -1734,11 +1747,35 @@ class LiveTelemetryEngine:
     def __init__(self):
         self.lock = threading.RLock()
         self.active_serials = {}  # {port: serial.Serial}
-        self.reader_threads = {}  # {port: Thread}
+        self.reader_threads = {}  # {port: Thread} (leitura UART pura)
+        self.processing_threads = {}  # {port: Thread} (parsing/estado da app)
         self.running = False
+
+        # --- Pipeline de aquisição desacoplada (reader <-> processing) -----------
+        # Reader thread: SÓ lê a porta e enfileira (chunk, t_mono, t_epoch).
+        # Processing thread: desenfileira, faz raw-capture, parsing e estado da app.
+        # Isolamento total por porta (fila + 2 threads + métricas dedicadas).
+        self.rx_queues = {}        # {port: queue.Queue de (bytes, float, float) | None(sentinela)}
+        self.port_acq = {}         # {port: métricas de aquisição por porta (ver _new_port_acq)}
+        # Leitura limitada a RX_MAX_READ por chamada -> chunks de tamanho LIMITADO
+        # (previsível): a capacidade da fila e o high-watermark passam a ser
+        # interpretáveis em bytes (<= maxchunks * RX_MAX_READ).
+        self.RX_MAX_READ = 4096
+        # Capacidade da fila por porta (em chunks de <=RX_MAX_READ). ~32 MiB máx/porta;
+        # normalmente quase vazia — queue_high_watermark revela enchimento real.
+        self.RX_QUEUE_MAXCHUNKS = 8192
+        # Limiar de diagnóstico de intervalo entre leituras (NÃO é prova de perda).
+        self.READ_GAP_THRESHOLD_MS = 20.0
         self.messages = []        # Ring buffer de mensagens
         self.max_messages = 20000
         self.seq_unwrap_state = {} # {port: full_seq_32bit}
+        # Contador de perda por porta: lacunas no nº de sequência (beacon) de cada frame 7B.
+        # Usa a seq16 CRUA por porta (independente do realinhamento ao Master) para medir
+        # perda real e localizá-la: lado PC (checksum/ressync/fila) vs. upstream (RF/firmware).
+        self.port_seq_stats = {}   # {port: {frames, last_seq16, seq_gap_total, csum_resync, ...}}
+        # Estado do frame MÍNIMO 0xA6 (16B) por porta: último {module_id, protocolo, seq,
+        # dist, TL, TG, ...} descodificado. Aditivo ao 7B, não substitui nada.
+        self.mini_frame_state = {}  # {port: {...}}
         self.msg_counter = 0
         self.node_states = {}     # {node_id: {role, port, last_seen, last_dist_m, ...}}
         self.ref_distances = {}   # {node_id: ref_dist_m do ultimo TWR calibrado}
@@ -1749,7 +1786,9 @@ class LiveTelemetryEngine:
         self.base_tg_us = None
         self.base_tg_epoch = None
         self.connected_ports = []
-        self.baudrate = 115200
+        # Baud por omissão alinhado com o firmware (460800). O arranque (--baud) também
+        # usa 460800; evita o mismatch vestigial de 115200 em connect() sem baud explícito.
+        self.baudrate = 460800
         self.sync_period_s = 0.5
         self.sync_period_ms = 500
         self.twr_freq_hz = 2.0
@@ -1760,6 +1799,8 @@ class LiveTelemetryEngine:
         self.session_filepath = None
         self.session_start_epoch = 0.0
         self.session_record_count = 0
+        # Captura silenciosa da UART (gravação crua byte-a-byte para reprodução fiel)
+        self.raw_capture = RawUartCapture() if RawUartCapture is not None else None
         self.last_seq_by_stream = {}
         self.algo_cycle_counter = 0
         self.stream_last_raw_seq = {}
@@ -1865,6 +1906,48 @@ class LiveTelemetryEngine:
                 "duration_s": round(time.time() - self.session_start_epoch, 1) if self.session_recording else 0.0
             }
 
+    # ---- Captura Silenciosa da UART (gravação crua + reprodução fiel) -------
+    def start_raw_capture(self, note=None, capture_only=False):
+        if self.raw_capture is None:
+            return {"status": "error", "message": "Módulo raw_capture indisponível"}
+        if not self.active_serials:
+            return {"status": "error", "message": "Nenhuma porta UART ligada para capturar"}
+        captures_dir = os.path.join(DATA_DIR, "raw_captures")
+        ports = list(self.active_serials.keys())
+        res = self.raw_capture.start(
+            captures_dir,
+            ports=ports,
+            baud=self.baudrate,
+            note=note,
+            capture_only=bool(capture_only),
+            app_version=CANONICAL_ALGO_VERSION,
+        )
+        mode = "crua (só receber e guardar)" if capture_only else "crua (em paralelo com a telemetria)"
+        self.add_system_log(
+            f"Captura silenciosa da UART iniciada [{mode}]: {res.get('filename')} ({len(ports)} portas)",
+            msg_type="system",
+        )
+        return {"status": "capture_started", **res}
+
+    def stop_raw_capture(self):
+        if self.raw_capture is None:
+            return {"status": "error", "message": "Módulo raw_capture indisponível"}
+        res = self.raw_capture.stop()
+        if res.get("status") == "capture_stopped":
+            self.add_system_log(
+                f"Captura silenciosa concluída: {res.get('filename')} "
+                f"({res.get('chunks')} chunks, {res.get('bytes')} bytes, {res.get('duration_s')}s)",
+                msg_type="system",
+            )
+        return res
+
+    def get_raw_capture_status(self):
+        if self.raw_capture is None:
+            return {"is_capturing": False, "available": False}
+        st = self.raw_capture.status()
+        st["available"] = True
+        return st
+
     def get_available_ports(self):
         ports = []
         try:
@@ -1885,7 +1968,7 @@ class LiveTelemetryEngine:
             print(f"[TELEMETRIA] Erro ao listar portas: {e}")
         return ports
 
-    def connect(self, target_ports=None, baud=115200):
+    def connect(self, target_ports=None, baud=460800):
         import serial
         self.baudrate = baud
         avail = self.get_available_ports()
@@ -1917,7 +2000,26 @@ class LiveTelemetryEngine:
                     ser.dtr = False
                     ser.rts = False
                     ser.open()
+
+                    # Buffer de receção do SO maior (absorve picos). Nem todos os
+                    # drivers/SO suportam -> tratar e registar o valor efetivo.
+                    rx_buf_applied = None
+                    try:
+                        ser.set_buffer_size(rx_size=1024 * 1024)
+                        rx_buf_applied = 1024 * 1024
+                    except Exception as _be:
+                        rx_buf_applied = None  # não suportado neste driver/SO
+
                     self.active_serials[port] = ser
+
+                    # Métricas de aquisição + fila dedicada por porta (isolamento).
+                    acq = self._new_port_acq()
+                    acq["rx_buffer_requested"] = 1024 * 1024
+                    acq["rx_buffer_applied"] = rx_buf_applied
+                    acq["baud"] = baud
+                    self.port_acq[port] = acq
+                    self.rx_queues[port] = queue.Queue(maxsize=self.RX_QUEUE_MAXCHUNKS)
+
                     success_ports.append(port)
 
                     # Associar à porta o nó já cacheado
@@ -1934,11 +2036,29 @@ class LiveTelemetryEngine:
                     except Exception:
                         pass
 
-                    t = threading.Thread(target=self._reader_worker, args=(port, ser), daemon=True)
+                    # Processing thread (parsing/estado) ANTES da reader, para que
+                    # a fila seja consumida assim que a leitura comece.
+                    pt = threading.Thread(target=self._processing_loop, args=(port,), daemon=True)
+                    self.processing_threads[port] = pt
+                    pt.start()
+
+                    t = threading.Thread(target=self._reader_loop, args=(port, ser), daemon=True)
                     self.reader_threads[port] = t
                     t.start()
+
+                    rxlog = f"{rx_buf_applied//1024} KiB" if rx_buf_applied else "default (não suportado)"
+                    self.add_system_log(f"Aquisição {port}: buffer RX {rxlog}, baud {baud}, pipeline reader/processing", msg_type="system")
                 except Exception as e:
                     print(f"[TELEMETRIA] Erro ao abrir {port}: {e}")
+                    # Se a processing thread chegou a arrancar mas a reader falhou,
+                    # liberta-a com a sentinela (evita thread órfã bloqueada em get()).
+                    if port in self.processing_threads and port not in self.reader_threads:
+                        q = self.rx_queues.get(port)
+                        if q is not None:
+                            try:
+                                q.put_nowait(None)
+                            except Exception:
+                                pass
 
             self.connected_ports = list(self.active_serials.keys())
 
@@ -1968,11 +2088,24 @@ class LiveTelemetryEngine:
                         ser.close()
                     except Exception:
                         pass
+                # Fechar o serial + remover do active_serials faz o READER sair; é ele
+                # que emite a sentinela (após o último enqueue), evitando perda silenciosa.
+                # O disconnect NÃO emite sentinela (evitaria a corrida produtor->sentinela).
                 self.reader_threads.pop(p, None)
+                self.rx_queues.pop(p, None)      # as threads mantêm a sua referência à fila
+                self.processing_threads.pop(p, None)
 
             self.connected_ports = list(self.active_serials.keys())
             if not self.active_serials:
                 self.running = False
+
+        # Se todas as portas ficaram desligadas, encerra uma captura em curso
+        # para garantir que o ficheiro .swraw é fechado de forma íntegra.
+        if not self.active_serials and self.raw_capture is not None and self.raw_capture.active:
+            try:
+                self.stop_raw_capture()
+            except Exception:
+                pass
 
         if to_close:
             self.add_system_log(f"Desconectado de: {', '.join(to_close)}", msg_type="system")
@@ -2016,6 +2149,19 @@ class LiveTelemetryEngine:
                 self._tdoa_reconstructors.clear()
             if hasattr(self, "seq_unwrap_state"):
                 self.seq_unwrap_state.clear()
+            if hasattr(self, "port_seq_stats"):
+                self.port_seq_stats.clear()
+            # Reinicia contadores de aquisição preservando config (buffer/baud) e threads vivas.
+            if hasattr(self, "port_acq"):
+                for p, acq in self.port_acq.items():
+                    for k in ("bytes_received", "bytes_enqueued", "bytes_processed",
+                              "queue_overflows", "queue_overflow_bytes", "queue_high_watermark",
+                              "queue_high_watermark_bytes", "in_waiting_max",
+                              "read_gap_over_count", "read_errors", "csum_resync", "resync_bytes"):
+                        acq[k] = 0
+                    acq["read_gap_max_ms"] = 0.0
+            if hasattr(self, "mini_frame_state"):
+                self.mini_frame_state.clear()
             if hasattr(self, "last_twr_dist"):
                 self.last_twr_dist.clear()
             if hasattr(self, "counters"):
@@ -2158,37 +2304,190 @@ class LiveTelemetryEngine:
 
 
 
-    def _reader_worker(self, port, ser):
-        # Utiliza o parser de stream binário e desmultiplexador 100% independente (binary_protocol.py)
-        parser = BinaryStreamParser()
-        while self.running and port in self.active_serials and ser.is_open:
-            try:
-                chunk = ser.read(1024)
-                if not chunk:
-                    continue
+    def _new_port_acq(self):
+        """Métricas de aquisição por porta (escritas sem lock partilhado: cada campo
+        tem um único escritor — reader OU processing — evitando corridas)."""
+        return {
+            # escritos pela READER thread:
+            "bytes_received": 0,        # total lido da porta
+            "bytes_enqueued": 0,        # total colocado na fila de processamento
+            "queue_overflows": 0,       # chunks descartados por fila cheia (NÃO silencioso)
+            "queue_overflow_bytes": 0,  # bytes descartados por overflow (contagem exata)
+            "queue_high_watermark": 0,  # ocupação máxima da fila (em chunks)
+            "queue_high_watermark_bytes": 0,  # ocupação máxima aproximada em bytes
+            "in_waiting_max": 0,        # máx. de bytes pendentes no buffer série do SO
+            "read_gap_max_ms": 0.0,     # maior intervalo entre leituras consecutivas
+            "read_gap_over_count": 0,   # nº de intervalos > READ_GAP_THRESHOLD_MS
+            "read_errors": 0,           # erros de leitura da porta
+            "rx_buffer_requested": 0,
+            "rx_buffer_applied": None,
+            "baud": 0,
+            # escritos pela PROCESSING thread:
+            "bytes_processed": 0,       # total efetivamente processado (desenfileirado)
+            "csum_resync": 0,           # recuperações por checksum (perda de bytes lado PC)
+            "resync_bytes": 0,          # bytes descartados na ressincronização do parser
+        }
 
-                for kind, item in parser.feed(chunk):
+    def _reader_loop(self, port, ser):
+        """READER: SÓ lê a porta e enfileira (chunk, t_mono, t_epoch). Sem parsing,
+        sem disco, sem self.lock — nunca bloqueia por processamento/HTTP/interface.
+
+        O READER é dono da sentinela de fim-de-stream: emite EXATAMENTE um None na
+        fila ao sair (try/finally), SEMPRE depois do seu último enqueue. Isto garante
+        ordem FIFO (dados antes da sentinela) e elimina a perda silenciosa no
+        disconnect() — o disconnect não emite sentinela (evita corrida produtor)."""
+        acq = self.port_acq.get(port)
+        q = self.rx_queues.get(port)
+        last_read_mono = time.perf_counter()
+        overflow_noticed = False
+        try:
+            while self.running and port in self.active_serials and ser.is_open:
+                try:
+                    now = time.perf_counter()
+                    gap_ms = (now - last_read_mono) * 1000.0
+                    last_read_mono = now
+                    if acq is not None:
+                        if gap_ms > acq["read_gap_max_ms"]:
+                            acq["read_gap_max_ms"] = gap_ms
+                        if gap_ms > self.READ_GAP_THRESHOLD_MS:
+                            acq["read_gap_over_count"] += 1
+
+                    iw = 0
+                    try:
+                        iw = ser.in_waiting
+                    except Exception:
+                        iw = 0
+                    if acq is not None and iw > acq["in_waiting_max"]:
+                        acq["in_waiting_max"] = iw
+
+                    # Drena o buffer do SO em chunks LIMITADOS (RX_MAX_READ) -> tamanho
+                    # de chunk previsível. Em repouso (iw==0) bloqueia até 50 ms sem busy-loop.
+                    to_read = min(iw, self.RX_MAX_READ) if iw > 0 else 1
+                    chunk = ser.read(to_read)
+                    if not chunk:
+                        continue
+
+                    clen = len(chunk)
+                    if acq is not None:
+                        acq["bytes_received"] += clen
+
+                    item = (chunk, now, time.time())
+                    if q is not None:
+                        try:
+                            q.put_nowait(item)
+                            if acq is not None:
+                                acq["bytes_enqueued"] += clen
+                                qs = q.qsize()
+                                if qs > acq["queue_high_watermark"]:
+                                    acq["queue_high_watermark"] = qs
+                                    acq["queue_high_watermark_bytes"] = qs * self.RX_MAX_READ
+                        except queue.Full:
+                            # Overflow EXPLÍCITO e observável (não silencioso): conta
+                            # eventos E bytes. Aviso lock-free (print), sem self.lock no reader.
+                            if acq is not None:
+                                acq["queue_overflows"] += 1
+                                acq["queue_overflow_bytes"] += clen
+                            if not overflow_noticed:
+                                overflow_noticed = True
+                                print(f"[TELEMETRIA] Aquisição {port}: fila de processamento cheia "
+                                      f"— chunk descartado (overflow). Processamento não acompanha a receção.")
+                except Exception as e:
+                    if acq is not None:
+                        acq["read_errors"] += 1
+                    if not self.running or port not in self.active_serials:
+                        print(f"[TELEMETRIA] Reader da porta {port} encerrado: {e}")
+                        break
+                    time.sleep(0.5)
+                    try:
+                        if not ser.is_open:
+                            ser.open()
+                    except Exception:
+                        time.sleep(0.5)
+        finally:
+            # Fecha o canal: sentinela best-effort (NÃO bloqueante) após o último
+            # enqueue. Se a fila estiver cheia, não bloqueia o reader — o processor
+            # termina na mesma pela verificação porta-ausente/engine-parado (ver
+            # _processing_loop), pelo que a sentinela nunca é condição necessária.
+            if q is not None:
+                try:
+                    q.put_nowait(None)
+                except Exception:
+                    pass
+
+    def _processing_loop(self, port):
+        """PROCESSING: desenfileira, faz raw-capture (com o carimbo de leitura),
+        parsing dos formatos e atualização do estado da app. Uma instância de parser
+        por porta (isolamento). Termina quando recebe a sentinela None."""
+        parser = BinaryStreamParser()
+        q = self.rx_queues.get(port)
+        acq = self.port_acq.get(port)
+        if q is None:
+            return
+        while True:
+            try:
+                # get com timeout: drena os itens pendentes; ao esgotar, decide o fim.
+                item = q.get(timeout=0.3)
+            except queue.Empty:
+                # Fila vazia: só termina se a porta já saiu (reader parou) ou o engine
+                # parou -> nessa altura NÃO há mais produção, logo nada fica por processar.
+                if (port not in self.active_serials) or (not self.running):
+                    break
+                continue
+            except Exception:
+                break
+            if item is None:
+                break  # sentinela de encerramento (caminho normal)
+            try:
+                chunk, t_mono, t_epoch = item
+                if acq is not None:
+                    acq["bytes_processed"] += len(chunk)
+
+                # Captura silenciosa com o carimbo EXATO da leitura (fidelidade total).
+                cap = self.raw_capture
+                if cap is not None and cap.active:
+                    cap.write(port, chunk, t_mono=t_mono, t_epoch=t_epoch)
+                    if cap.capture_only:
+                        continue  # modo "apenas receber e guardar": sem parsing
+
+                for kind, pitem in parser.feed(chunk):
                     if kind == 'binary':
                         try:
-                            self._process_binary_tdoa_frame(port, item)
+                            self._process_binary_tdoa_frame(port, pitem)
                         except Exception as be:
                             print(f"[TELEMETRIA] Erro ao processar frame binário na porta {port}: {be}")
+                    elif kind == 'mini':
+                        try:
+                            self._process_mini_frame(port, pitem)
+                        except Exception as fe:
+                            print(f"[TELEMETRIA] Erro ao processar frame mínimo 0xA6 na porta {port}: {fe}")
                     elif kind == 'ascii':
                         try:
-                            self._process_line(port, item)
+                            self._process_line(port, pitem)
                         except Exception as le:
                             print(f"[TELEMETRIA] Erro ao processar linha na porta {port}: {le}")
 
+                # Propaga os contadores byte-a-byte do parser (checksum/ressync = perda
+                # lado PC) para a saúde de aquisição desta porta.
+                if parser.csum_resyncs or parser.frames_ok or parser.mini_frames_ok:
+                    if acq is not None:
+                        acq["csum_resync"] = parser.csum_resyncs
+                        acq["resync_bytes"] = parser.resync_bytes
+                    with self.lock:
+                        st = self.port_seq_stats.get(port)
+                        if st is None:
+                            st = {
+                                "frames": 0, "first_seq16": 0, "last_seq16": 0,
+                                "seq_gap_total": 0, "gap_events": 0, "max_gap": 0,
+                                "seq_regress": 0, "first_mono": time.perf_counter(),
+                                "last_mono": time.perf_counter(),
+                                "csum_resync": 0, "resync_bytes": 0,
+                            }
+                            self.port_seq_stats[port] = st
+                        st["csum_resync"] = parser.csum_resyncs
+                        st["resync_bytes"] = parser.resync_bytes
+                        st["mini_frames"] = parser.mini_frames_ok
             except Exception as e:
-                if not self.running or port not in self.active_serials:
-                    print(f"[TELEMETRIA] Worker da porta {port} encerrado: {e}")
-                    break
-                time.sleep(0.5)
-                try:
-                    if not ser.is_open:
-                        ser.open()
-                except Exception:
-                    time.sleep(0.5)
+                print(f"[TELEMETRIA] Processing da porta {port}: erro {e}")
 
     def _is_master_port(self, port):
         curr_master = self.master_rotation.get("current_master_id")
@@ -2199,6 +2498,220 @@ class LiveTelemetryEngine:
         if role:
             return role == "Master"
         return False
+
+    # Limiar de delta de sequência acima do qual um salto NÃO é contado como perda
+    # (reconexão, silêncio longo, rollover ou pacote muito fora de ordem → ruído, não perda).
+    SEQ_GAP_MAX = 4096
+
+    def _track_port_seq(self, port, seq16):
+        """
+        Atualiza o contador de lacunas de sequência da porta a partir da seq16 crua do frame.
+        Deve ser chamado por frame 7B válido, já sob self.lock (serializado).
+
+        A seq16 é o nº de beacon do enxame; frames consecutivos na mesma porta devem
+        incrementar de 1. Um delta > 1 (até SEQ_GAP_MAX) significa frames em falta — soma
+        de perda RF + firmware-TX + linha + PC (limite superior). A componente PC/driver é
+        isolada à parte pelos contadores de checksum/ressync do parser e da fila de captura.
+        """
+        now = time.perf_counter()
+        st = self.port_seq_stats.get(port)
+        if st is None:
+            st = {
+                "frames": 0, "first_seq16": seq16, "last_seq16": seq16,
+                "seq_gap_total": 0, "gap_events": 0, "max_gap": 0, "seq_regress": 0,
+                "first_mono": now, "last_mono": now,
+                "csum_resync": 0, "resync_bytes": 0,
+            }
+            self.port_seq_stats[port] = st
+            st["frames"] = 1
+            st["last_mono"] = now
+            return
+
+        prev = st["last_seq16"]
+        d = (seq16 - prev) & 0xFFFF   # delta com rollover 0xFFFF→0x0000 natural
+        if d == 0:
+            st["seq_regress"] += 1            # duplicado
+        elif d == 1:
+            pass                              # consecutivo perfeito (sem perda)
+        elif d <= self.SEQ_GAP_MAX:
+            missing = d - 1
+            st["seq_gap_total"] += missing
+            st["gap_events"] += 1
+            if missing > st["max_gap"]:
+                st["max_gap"] = missing
+        else:
+            st["seq_regress"] += 1            # salto enorme / fora de ordem → não é perda
+
+        st["last_seq16"] = seq16
+        st["frames"] += 1
+        st["last_mono"] = now
+
+    def _build_acquisition_health(self):
+        """
+        Resumo de saúde da aquisição por porta + veredito de localização da perda.
+        Deve ser chamado sob self.lock.
+
+        O veredito assenta APENAS no sinal fiável de perda — a integridade de bytes
+        (ressync de checksum + descartes da fila). A `seq16` é um contador GLOBAL de beacon
+        amostrado de forma esparsa por porta, por isso `seq_gap_total` mede a esparsidade de
+        amostragem (`beacon_sampling_pct`), NÃO perda de dados — fica como campo informativo.
+
+        verdict:
+          - "pc"    → há perda de bytes no lado PC/driver (ressync de checksum > 0 ou fila a
+                      descartar): o PC/buffer não acompanha → subir buffer/latência ou baud.
+          - "clean" → o fluxo de bytes chega íntegro ao PC (0 ressync, 0 descartes). Perda a
+                      montante (RF/firmware) NÃO é observável a partir do payload 7B (não há
+                      contador de frame por porta), apenas a integridade de bytes o é.
+        """
+        ports = {}
+        agg_frames = agg_gap = agg_csum = 0
+        for port, st in self.port_seq_stats.items():
+            frames = st.get("frames", 0)
+            gap = st.get("seq_gap_total", 0)
+            csum = st.get("csum_resync", 0)
+            total = frames + gap
+            sampling_pct = round(100.0 * gap / total, 3) if total > 0 else 0.0
+            dur = st.get("last_mono", 0.0) - st.get("first_mono", 0.0)
+            fps = round(frames / dur, 1) if dur > 0.2 else 0.0
+            ports[port] = {
+                "frames": frames,
+                "frames_per_s": fps,
+                "seq_gap_total": gap,            # informativo (amostragem do beacon global)
+                "beacon_sampling_pct": sampling_pct,  # informativo, NÃO é perda
+                "gap_events": st.get("gap_events", 0),
+                "max_gap": st.get("max_gap", 0),
+                "seq_regress": st.get("seq_regress", 0),
+                "csum_resync": csum,            # perda de bytes do lado PC (fiável)
+                "resync_bytes": st.get("resync_bytes", 0),
+                "pc_side_loss": bool(csum > 0),
+                "bytes_ok": bool(csum == 0),
+            }
+            agg_frames += frames
+            agg_gap += gap
+            agg_csum += csum
+
+        # Anexa as métricas da pipeline de aquisição (reader/fila/processing) por porta
+        # e agrega. Distingue camadas: fila da app (queue_overflows) vs. bytes lado
+        # PC/driver (csum_resync) vs. captura em disco (queue_dropped).
+        agg_rx = agg_enq = agg_proc = agg_qovf = agg_rerr = 0
+        agg_qovf_bytes = 0
+        agg_in_wait_max = 0
+        agg_read_gap_max = 0.0
+        for port, acq in self.port_acq.items():
+            entry = ports.get(port)
+            csum_p = acq.get("csum_resync", 0)
+            if entry is None:
+                entry = {
+                    "frames": 0, "frames_per_s": 0.0, "seq_gap_total": 0,
+                    "beacon_sampling_pct": 0.0, "gap_events": 0, "max_gap": 0,
+                    "seq_regress": 0, "csum_resync": csum_p,
+                    "resync_bytes": acq.get("resync_bytes", 0),
+                    "pc_side_loss": bool(csum_p > 0), "bytes_ok": bool(csum_p == 0),
+                }
+                ports[port] = entry
+            entry["acquisition"] = {
+                "bytes_received": acq.get("bytes_received", 0),
+                "bytes_enqueued": acq.get("bytes_enqueued", 0),
+                "bytes_processed": acq.get("bytes_processed", 0),
+                "queue_overflows": acq.get("queue_overflows", 0),
+                "queue_overflow_bytes": acq.get("queue_overflow_bytes", 0),
+                "queue_high_watermark": acq.get("queue_high_watermark", 0),
+                "queue_high_watermark_bytes": acq.get("queue_high_watermark_bytes", 0),
+                "in_waiting_max": acq.get("in_waiting_max", 0),
+                "read_gap_max_ms": round(acq.get("read_gap_max_ms", 0.0), 2),
+                "read_gap_over_count": acq.get("read_gap_over_count", 0),
+                "read_errors": acq.get("read_errors", 0),
+                "rx_buffer_applied": acq.get("rx_buffer_applied"),
+                "rx_buffer_requested": acq.get("rx_buffer_requested", 0),
+                "baud": acq.get("baud", 0),
+            }
+            agg_rx += acq.get("bytes_received", 0)
+            agg_enq += acq.get("bytes_enqueued", 0)
+            agg_proc += acq.get("bytes_processed", 0)
+            agg_qovf += acq.get("queue_overflows", 0)
+            agg_qovf_bytes += acq.get("queue_overflow_bytes", 0)
+            agg_rerr += acq.get("read_errors", 0)
+            if acq.get("in_waiting_max", 0) > agg_in_wait_max:
+                agg_in_wait_max = acq.get("in_waiting_max", 0)
+            if acq.get("read_gap_max_ms", 0.0) > agg_read_gap_max:
+                agg_read_gap_max = acq.get("read_gap_max_ms", 0.0)
+
+        q_drop = 0
+        try:
+            if self.raw_capture is not None and getattr(self.raw_capture, "active", False):
+                q_drop = self.raw_capture.status().get("dropped", 0) or 0
+        except Exception:
+            q_drop = 0
+
+        agg_total = agg_frames + agg_gap
+        agg_sampling_pct = round(100.0 * agg_gap / agg_total, 3) if agg_total > 0 else 0.0
+        # Veredito (contrato retrocompatível: "clean"/"pc" — consumido pela UI e testes).
+        pc_side = bool(agg_csum > 0 or q_drop > 0 or agg_qovf > 0)
+        verdict = "pc" if pc_side else "clean"
+        # LOCALIZAÇÃO da camada de perda (campo novo, aditivo). Quando não há sinal
+        # fiável, a camada é "none" (não determinada — não se afirma onde ocorreu):
+        #   app_queue  -> a fila interna da app transbordou (processamento não acompanha)
+        #   pc_bytes   -> perda de bytes no lado PC/driver/link (ressync de checksum)
+        #   disk_queue -> a fila de captura em disco descartou
+        if agg_qovf > 0:
+            loss_layer = "app_queue"
+        elif agg_csum > 0:
+            loss_layer = "pc_bytes"
+        elif q_drop > 0:
+            loss_layer = "disk_queue"
+        else:
+            loss_layer = "none"
+
+        return {
+            "ports": ports,
+            "frames_total": agg_frames,
+            "seq_gap_total": agg_gap,                 # informativo
+            "beacon_sampling_pct": agg_sampling_pct,  # informativo, NÃO é perda
+            "csum_resync_total": agg_csum,            # perda de bytes do lado PC (fiável)
+            "queue_dropped": q_drop,                  # captura em disco (raw_capture)
+            # Agregados da pipeline de aquisição:
+            "bytes_received_total": agg_rx,
+            "bytes_enqueued_total": agg_enq,
+            "bytes_processed_total": agg_proc,
+            "queue_overflows_total": agg_qovf,        # perda na fila interna da app (eventos)
+            "queue_overflow_bytes_total": agg_qovf_bytes,  # bytes descartados por overflow
+            "read_errors_total": agg_rerr,
+            "in_waiting_max": agg_in_wait_max,
+            "read_gap_max_ms": round(agg_read_gap_max, 2),
+            "pc_side_loss": pc_side,
+            "bytes_ok": bool(agg_csum == 0 and q_drop == 0 and agg_qovf == 0),
+            "verdict": verdict,          # "clean" | "pc" (retrocompatível)
+            "loss_layer": loss_layer,    # "none" | "app_queue" | "pc_bytes" | "disk_queue"
+        }
+
+    def _process_mini_frame(self, port, frame):
+        """
+        Processa um frame MÍNIMO 0xA6 (BinaryMiniFrame) — aditivo ao 7B.
+        Guarda o último estado descodificado por porta: protocolo, tempos medidos (TL/TG),
+        sequência, distância e ID do módulo. Não interfere com o pipeline do 7B.
+        """
+        node_id = "%04X" % (int(frame.module_id) & 0xFFFF)
+        with self.lock:
+            self.counters["mini_received"] = self.counters.get("mini_received", 0) + 1
+            st = self.mini_frame_state.get(port)
+            if st is None:
+                st = {"count": 0}
+                self.mini_frame_state[port] = st
+            st.update({
+                "port": port,
+                "module_id": frame.module_id,
+                "node_id": node_id,
+                "protocol": "TWR" if frame.is_twr else "TDoA",
+                "seq": frame.seq16,
+                "dist_mm": frame.dist_mm,
+                "dist_m": frame.dist_m,
+                "tl_us": frame.tl_us,
+                "tg_us": frame.tg_us,
+                "valid": frame.is_valid_dist,
+                "sync_ok": frame.sync_ok,
+                "ts": time.time(),
+                "count": st.get("count", 0) + 1,
+            })
 
     def _process_binary_tdoa_frame(self, port, frame):
         # Registar que a porta possui fluxo binário 7B ativo (550 Hz)
@@ -2267,6 +2780,8 @@ class LiveTelemetryEngine:
         with self.lock:
             self.msg_counter += 1
             self.counters["uart_received"] = self.counters.get("uart_received", 0) + 1
+            # Contador de perda por porta (lacunas de sequência do beacon por frame 7B válido)
+            self._track_port_seq(port, seq16)
             now_epoch = time.time()
             if self.t0_epoch is None:
                 self.t0_epoch = now_epoch
@@ -2900,6 +3415,8 @@ class LiveTelemetryEngine:
 
             seq = int(m_seq.group(1)) if m_seq else None
             src = m_mstr.group(1).upper().zfill(4) if m_mstr else "0001"
+            if src not in {"0000", "0001", "0002", "0003", "0004", "0005", "0006"}:
+                return None
             subslot = int(m_slot.group(1)) if m_slot else (int(src, 16) & 0x07 if src else 0)
 
             # Identificar o Slave recetor da porta COM
@@ -3161,6 +3678,8 @@ class LiveTelemetryEngine:
                 dst = raw_d[1:].upper().zfill(4)
             else:
                 dst = "0002" if src == "0001" else "0001"
+            if src not in {"0000", "0001", "0002", "0003", "0004", "0005", "0006"} or dst not in {"0000", "0001", "0002", "0003", "0004", "0005", "0006"}:
+                return None
 
             # NOTA CRÍTICA: DS-TWR é 100% BIDIRECIONAL!
             # M01->S02: Master (0001) mediu distância até Slave 2 (0002) => link 0001->0002
@@ -3275,6 +3794,9 @@ class LiveTelemetryEngine:
         if not node_id:
             return
         node_id = str(node_id).upper().replace("0X", "").zfill(4) if len(str(node_id)) <= 4 else str(node_id)
+        # Rejeitar estritamente nós fantasma fora do catálogo físico de 6 nós (0001..0006), ex: 000E de linha UART truncada
+        if node_id not in {"0001", "0002", "0003", "0004", "0005", "0006"}:
+            return
         now = time.time()
 
         # Garantir unicidade: uma porta COM só pode estar associada a 1 único nó ativo
@@ -3366,9 +3888,9 @@ class LiveTelemetryEngine:
 
     def get_status(self, since_id=0):
         with self.lock:
-            # Purgar nó fantasma 0000 se o nó real 0001 estiver ativo
-            if "0000" in self.node_states and ("0001" in self.node_states or len(self.node_states) > 6):
-                del self.node_states["0000"]
+            # Purgar qualquer nó fantasma fora do catálogo {0001..0006} (ex: 0000, 000E)
+            for ghost_id in [k for k in list(self.node_states.keys()) if k not in {"0001", "0002", "0003", "0004", "0005", "0006"}]:
+                del self.node_states[ghost_id]
 
             msgs_rev = []
             for m in reversed(self.messages):
@@ -3576,7 +4098,10 @@ class LiveTelemetryEngine:
                 "current_master_id": self.master_rotation.get("current_master_id"),
                 "next_master_id": self.master_rotation.get("next_master_id"),
                 "master_confirmed": self.master_rotation.get("master_confirmed"),
-                "recording": self.get_session_recording_status()
+                "recording": self.get_session_recording_status(),
+                "raw_capture": self.get_raw_capture_status(),
+                "acquisition_health": self._build_acquisition_health(),
+                "mini_frames": {p: dict(s) for p, s in self.mini_frame_state.items()}
             }
 
 GLOBAL_TELEMETRY_ENGINE = LiveTelemetryEngine()
@@ -3919,15 +4444,9 @@ class SwarmLocHttpHandler(http.server.BaseHTTPRequestHandler):
             self.serve_static_file(safe_path, c_type)
             return
 
-        # 2.1 Servir documentação interactiva Doxygen e grafos AST da pasta docs/
+        # 2.1 Servir documentacao interactiva Doxygen e grafos AST da pasta docs/ (Multi-root fallback)
         if path.startswith("/docs/"):
             rel_path = path[len("/docs/"):].lstrip("/\\")
-            project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-            docs_root = os.path.normpath(os.path.join(project_root, "docs"))
-            safe_path = os.path.normpath(os.path.join(docs_root, rel_path))
-            if not safe_path.startswith(docs_root):
-                self.send_error(403, "Acesso Negado")
-                return
             ext = os.path.splitext(rel_path)[1].lower()
             mime_types = {
                 ".html": "text/html; charset=utf-8",
@@ -3940,17 +4459,28 @@ class SwarmLocHttpHandler(http.server.BaseHTTPRequestHandler):
                 ".md": "text/plain; charset=utf-8"
             }
             c_type = mime_types.get(ext, "application/octet-stream")
-            self.serve_static_file(safe_path, c_type)
+            file_served = False
+            for r in get_documentation_roots():
+                docs_dir = os.path.normpath(os.path.join(r, "docs"))
+                cand_path = os.path.normpath(os.path.join(docs_dir, rel_path))
+                if cand_path.startswith(docs_dir) and os.path.isfile(cand_path):
+                    self.serve_static_file(cand_path, c_type)
+                    file_served = True
+                    break
+            if not file_served:
+                self.send_error(404, "Ficheiro de documentacao nao encontrado")
             return
 
         if path == "/api/docs/status":
-            project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-            idx_file = os.path.join(project_root, "docs", "doxygen", "html", "index.html")
-            exists = os.path.exists(idx_file)
+            exists = False
             mtime_str = "Nunca gerada"
-            if exists:
-                mtime = os.path.getmtime(idx_file)
-                mtime_str = datetime.datetime.fromtimestamp(mtime).strftime("%d/%m/%Y %H:%M:%S")
+            for r in get_documentation_roots():
+                idx_file = os.path.join(r, "docs", "doxygen", "html", "index.html")
+                if os.path.isfile(idx_file):
+                    exists = True
+                    mtime = os.path.getmtime(idx_file)
+                    mtime_str = datetime.datetime.fromtimestamp(mtime).strftime("%d/%m/%Y %H:%M:%S")
+                    break
             self.send_json_response({
                 "status": "ok",
                 "exists": exists,
@@ -4122,6 +4652,89 @@ class SwarmLocHttpHandler(http.server.BaseHTTPRequestHandler):
             self.send_json_response(status_data)
             return
 
+        # 6.55. API REST: Captura Silenciosa da UART — estado, listagem e download
+        if path == "/api/capture/status":
+            self.send_json_response(GLOBAL_TELEMETRY_ENGINE.get_raw_capture_status())
+            return
+
+        if path == "/api/capture/list":
+            captures_dir = os.path.join(DATA_DIR, "raw_captures")
+            items = list_raw_captures(captures_dir) if list_raw_captures else []
+            self.send_json_response({"status": "success", "captures": items, "count": len(items)})
+            return
+
+        if path == "/api/capture/info":
+            query = urllib.parse.parse_qs(url.query)
+            fn = query.get("file", [None])[0]
+            if not fn:
+                self.send_error(400, "Parametro 'file' obrigatorio")
+                return
+            fp = os.path.join(DATA_DIR, "raw_captures", os.path.basename(fn))
+            if not os.path.isfile(fp) or summarize_capture is None:
+                self.send_error(404, "Captura nao encontrada")
+                return
+            try:
+                self.send_json_response({"status": "success", "info": summarize_capture(fp)})
+            except Exception as e:
+                self.send_json_response({"status": "error", "message": str(e)}, code=500)
+            return
+
+        if path == "/api/capture/download":
+            query = urllib.parse.parse_qs(url.query)
+            fn = query.get("file", [None])[0]
+            fmt = query.get("format", ["raw"])[0].lower()
+            if not fn:
+                self.send_error(400, "Parametro 'file' obrigatorio")
+                return
+            fn_safe = os.path.basename(fn)
+            fp = os.path.join(DATA_DIR, "raw_captures", fn_safe)
+            if not os.path.isfile(fp):
+                self.send_error(404, "Captura nao encontrada")
+                return
+            stem = os.path.splitext(fn_safe)[0]
+            try:
+                if fmt in ("csv", "jsonl"):
+                    # Gera a exportação em memória a partir dos registos crus (para estudo)
+                    try:
+                        import raw_capture as _rc
+                    except ImportError:
+                        from python import raw_capture as _rc
+                    import io as _io
+                    buf = _io.StringIO()
+                    if fmt == "csv":
+                        buf.write("idx,t_mono_s,t_epoch,iso_time,port,n_bytes,hex_payload\n")
+                        for rec in _rc.iter_records(fp):
+                            iso = datetime.datetime.fromtimestamp(rec["t_epoch"]).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+                            buf.write("%d,%.6f,%.6f,%s,%s,%d,%s\n" % (
+                                rec["i"], rec["t_mono"], rec["t_epoch"], iso, rec["port"], len(rec["data"]), rec["data"].hex()))
+                        out_bytes = buf.getvalue().encode("utf-8")
+                        ctype = "text/csv; charset=utf-8"
+                        out_name = stem + ".csv"
+                    else:
+                        for rec in _rc.iter_records(fp):
+                            buf.write(json.dumps({
+                                "i": rec["i"], "t_mono": round(rec["t_mono"], 6), "t_epoch": round(rec["t_epoch"], 6),
+                                "port": rec["port"], "len": len(rec["data"]), "hex": rec["data"].hex()}, ensure_ascii=False) + "\n")
+                        out_bytes = buf.getvalue().encode("utf-8")
+                        ctype = "application/x-ndjson; charset=utf-8"
+                        out_name = stem + ".jsonl"
+                else:
+                    with open(fp, "rb") as f:
+                        out_bytes = f.read()
+                    ctype = "application/octet-stream"
+                    out_name = fn_safe
+            except Exception as e:
+                self.send_json_response({"status": "error", "message": str(e)}, code=500)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Disposition", f'attachment; filename="{out_name}"')
+            self.send_header("Content-Length", str(len(out_bytes)))
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(out_bytes)
+            return
+
         # 6.6. API REST: Lista de Gravacoes de Telemetria Stream
         if path == "/api/live/recordings":
             items = list_live_recordings()
@@ -4180,35 +4793,43 @@ class SwarmLocHttpHandler(http.server.BaseHTTPRequestHandler):
         url = urllib.parse.urlparse(self.path)
         path = url.path
 
-        # 0.0 API REST: Atualizar Documentação Interativa Doxygen + Graphviz AST Flow
+        # 0.0 API REST: Atualizar Documentacao Interativa Doxygen + Graphviz AST Flow
         if path == "/api/docs/update":
             try:
-                project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
                 doxy_cmd = "doxygen"
-                gen_script = os.path.join(project_root, "tools", "generate_algorithm_flowchart.py")
+                target_root = None
+                for r in get_documentation_roots():
+                    if os.path.isfile(os.path.join(r, "Doxyfile")):
+                        target_root = r
+                        break
+                if not target_root:
+                    target_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+                gen_script = os.path.join(target_root, "tools", "generate_algorithm_flowchart.py")
 
                 # 1. Executar Doxygen
                 doxy_res = subprocess.run(
                     [doxy_cmd, "Doxyfile"],
-                    cwd=project_root,
+                    cwd=target_root,
                     capture_output=True,
                     text=True,
                     check=True
                 )
 
                 # 2. Executar Extrator AST e gerador de grafos
-                ast_res = subprocess.run(
-                    [sys.executable, gen_script],
-                    cwd=project_root,
-                    capture_output=True,
-                    text=True,
-                    check=True
-                )
+                if os.path.isfile(gen_script):
+                    ast_res = subprocess.run(
+                        [sys.executable, gen_script],
+                        cwd=target_root,
+                        capture_output=True,
+                        text=True,
+                        check=True
+                    )
 
                 now_str = datetime.datetime.now().strftime("%d/%m/%Y %H:%M:%S")
                 self.send_json_response({
                     "status": "ok",
-                    "message": "Documentação e grafos AST atualizados com sucesso!",
+                    "message": "Documentacao e grafos AST atualizados com sucesso!",
                     "last_update": now_str
                 })
             except Exception as e:
@@ -4230,7 +4851,8 @@ class SwarmLocHttpHandler(http.server.BaseHTTPRequestHandler):
                     pass
             ports = payload.get("ports")
             port = payload.get("port")
-            baud = int(payload.get("baud", 115200))
+            # Fallback = default configurável do motor (arg --baud), não um valor fixo
+            baud = int(payload.get("baud", GLOBAL_TELEMETRY_ENGINE.baudrate))
             target = ports if ports else (port if port else "all")
             connected = GLOBAL_TELEMETRY_ENGINE.connect(target, baud=baud)
             self.send_json_response({
@@ -4257,6 +4879,58 @@ class SwarmLocHttpHandler(http.server.BaseHTTPRequestHandler):
         if path == "/api/live/record/stop":
             res = GLOBAL_TELEMETRY_ENGINE.stop_session_recording()
             self.send_json_response(res)
+            return
+
+        # API REST: Captura Silenciosa da UART — iniciar / parar / eliminar
+        if path == "/api/capture/start":
+            content_length = int(self.headers.get("Content-Length", 0))
+            payload = {}
+            if content_length > 0:
+                try:
+                    payload = json.loads(self.rfile.read(content_length).decode("utf-8"))
+                except Exception:
+                    pass
+            res = GLOBAL_TELEMETRY_ENGINE.start_raw_capture(
+                note=payload.get("note"),
+                capture_only=bool(payload.get("capture_only", False)),
+            )
+            self.send_json_response(res)
+            return
+
+        if path == "/api/capture/stop":
+            res = GLOBAL_TELEMETRY_ENGINE.stop_raw_capture()
+            self.send_json_response(res)
+            return
+
+        if path == "/api/capture/delete":
+            content_length = int(self.headers.get("Content-Length", 0))
+            payload = {}
+            if content_length > 0:
+                try:
+                    payload = json.loads(self.rfile.read(content_length).decode("utf-8"))
+                except Exception:
+                    pass
+            filename = payload.get("filename")
+            if not filename:
+                self.send_json_response({"status": "error", "message": "Parametro 'filename' em falta"}, code=400)
+                return
+            try:
+                base = os.path.basename(filename)
+                removed = []
+                # Remove a captura e quaisquer exportações irmãs (.csv/.jsonl)
+                stem = os.path.splitext(base)[0]
+                cap_dir = os.path.join(DATA_DIR, "raw_captures")
+                for cand in (base, stem + ".csv", stem + ".jsonl"):
+                    fp = os.path.join(cap_dir, cand)
+                    if os.path.isfile(fp):
+                        os.remove(fp)
+                        removed.append(cand)
+                if removed:
+                    self.send_json_response({"status": "success", "removed": removed})
+                else:
+                    self.send_json_response({"status": "error", "message": "Ficheiro nao encontrado"}, code=404)
+            except Exception as e:
+                self.send_json_response({"status": "error", "message": str(e)}, code=500)
             return
 
         if path == "/api/live/record/status":
@@ -4780,7 +5454,16 @@ def main():
     parser.add_argument("--ref", type=float, default=None, help="Distância real de referência em metros")
     parser.add_argument("--cli", action="store_true", help="Forçar execução em modo terminal sem abrir GUI nem Web")
     parser.add_argument("--web", action="store_true", help="Forçar abertura do servidor Web GUI")
+    parser.add_argument("--baud", type=int, default=460800,
+                        help="Baud por omissão da UART para conexões sem baud explícito (115200/230400/460800/921600; padrão oficial: 460800 — 921600 satura o J-Link OB do COM14)")
     args = parser.parse_args()
+
+    # Default de baud configurável no arranque (a UI envia o baud escolhido por conexão;
+    # este default serve conexões API sem baud explícito e o estado inicial do motor).
+    try:
+        GLOBAL_TELEMETRY_ENGINE.baudrate = int(args.baud)
+    except Exception:
+        pass
 
     if args.cli:
         if not args.inputs:
