@@ -116,6 +116,13 @@ except ImportError:
         summarize_capture = None
         CAPTURE_EXT = ".swraw"
 
+# Telemetria UWB v2 (contrato v2.3.2): processamento no backend (B1/B2). Aditivo: só atua sobre
+# frames 0xA8; os formatos legados (7B, 16B, ASCII) seguem o caminho existente sem alterações.
+try:
+    from telemetry_v2_engine import TelemetryV2Hub
+except ImportError:
+    from python.telemetry_v2_engine import TelemetryV2Hub
+
 # Importar validador de integridade e checksum FNV-1a
 try:
     from download_raw import compute_fnv1a, verify_binary_dump
@@ -2465,6 +2472,15 @@ class LiveTelemetryEngine:
                             self._process_line(port, pitem)
                         except Exception as le:
                             print(f"[TELEMETRIA] Erro ao processar linha na porta {port}: {le}")
+                    elif kind == 'v2':
+                        try:
+                            self._process_v2_frame(port, pitem)
+                        except Exception as ve:
+                            print(f"[TELEMETRIA] Erro ao processar frame v2 (0xA8) na porta {port}: {ve}")
+
+                if parser.v2_candidates:
+                    TELEMETRY_V2_HUB.update_parser_counters(port, parser.v2_counters())
+                    self._send_v2_mark_if_due(port)
 
                 # Propaga os contadores byte-a-byte do parser (checksum/ressync = perda
                 # lado PC) para a saúde de aquisição desta porta.
@@ -2683,6 +2699,36 @@ class LiveTelemetryEngine:
             "verdict": verdict,          # "clean" | "pc" (retrocompatível)
             "loss_layer": loss_layer,    # "none" | "app_queue" | "pc_bytes" | "disk_queue"
         }
+
+    def _send_v2_mark_if_due(self, port):
+        """E9 (§16): comando "M <u32>" a cada 10 s, APENAS para portas que já emitiram telemetria v2
+        (o firmware legado nunca o recebe). T(envio) é registado antes da escrita."""
+        tag = TELEMETRY_V2_HUB.mark_due(port, time.perf_counter_ns())
+        if tag is None:
+            return
+        with self.lock:
+            ser = self.active_serials.get(port)
+            if ser is None or not getattr(ser, "is_open", False):
+                return
+            try:
+                TELEMETRY_V2_HUB.register_mark_sent(port, tag, time.perf_counter_ns())
+                ser.write(("M %d" % tag).encode("ascii") + b"\r\n")
+                ser.flush()
+            except Exception as e:
+                print(f"[TELEMETRIA] Falha ao enviar MARK v2 para {port}: {e}")
+
+    def _process_v2_frame(self, port, frame):
+        """Telemetria v2 (§12): entrega o frame aceite (estrutura + CRC) ao hub v2, com a
+        identidade da porta para a regra S1. Não altera o estado legado da Live."""
+        expected = None
+        nid = MODULE_IDENTITY_CACHE.get(port, {}).get("node_id")
+        if nid:
+            try:
+                expected = int(str(nid), 16)
+            except ValueError:
+                expected = None
+        TELEMETRY_V2_HUB.set_expected_node(port, expected)
+        TELEMETRY_V2_HUB.ingest(port, frame)
 
     def _process_mini_frame(self, port, frame):
         """
@@ -4105,6 +4151,24 @@ class LiveTelemetryEngine:
             }
 
 GLOBAL_TELEMETRY_ENGINE = LiveTelemetryEngine()
+# Estado global e persistente das premissas H_cancel/H_Λ (§4.3: "violada" não é volátil).
+# Regra de pertença após recuo de frame_seq (§9.4): "literal" (especificação, por omissão) ou
+# "conservadora" (opção NÃO normativa, escolhida por configuração do ambiente de teste).
+TELEMETRY_V2_HUB = TelemetryV2Hub(premissas_path=os.path.join(DATA_DIR, "telemetry_v2", "premissas.json"),
+                                  regra_pertenca=os.environ.get("SWARMLOC_V2_REGRA_PERTENCA", "literal"))
+
+# Operações que alteram premissas (E8/E9) exigem um token partilhado no cabeçalho X-SwarmLoc-Token.
+# Sem SWARMLOC_V2_OP_TOKEN definido no ambiente do servidor, essas operações estão DESATIVADAS.
+SWARMLOC_V2_OP_TOKEN = os.environ.get("SWARMLOC_V2_OP_TOKEN") or None
+
+
+def cached_module_identity(port: str) -> dict:
+    """Identidade do módulo SÓ a partir da cache (sem abrir a porta, sem comunicação UART)."""
+    cached = MODULE_IDENTITY_CACHE.get(port)
+    if cached:
+        return dict(cached, identificacao="cache")
+    return {"device": port, "node_id": "", "role": "", "role_hint": "", "is_identified": False,
+            "identificacao": "nao_sondado"}
 
 # =============================================================================
 # 4. SERVIDOR HTTP REST E SERVIÇO DE FICHEIROS ESTÁTICOS
@@ -4618,7 +4682,9 @@ class SwarmLocHttpHandler(http.server.BaseHTTPRequestHandler):
                                 "jlink" in desc_str.lower() or 
                                 "segger" in mfg_str.lower())
                     
-                    ident = probe_module_identity(p.device)
+                    # Consulta passiva: nunca abre a porta nem envia comandos (a sondagem ativa
+                    # é a operação explícita POST /api/modules/probe).
+                    ident = cached_module_identity(p.device)
 
                     ports_info.append({
                         "device": p.device,
@@ -4628,7 +4694,8 @@ class SwarmLocHttpHandler(http.server.BaseHTTPRequestHandler):
                         "is_jlink": is_jlink,
                         "node_id": ident.get("node_id", ""),
                         "role": ident.get("role", ""),
-                        "role_hint": ident.get("role_hint", "")
+                        "role_hint": ident.get("role_hint", ""),
+                        "identificacao": ident.get("identificacao", "nao_sondado")
                     })
             except Exception as e:
                 print(f"[ERRO] Falha ao detetar portas série: {e}")
@@ -4650,6 +4717,36 @@ class SwarmLocHttpHandler(http.server.BaseHTTPRequestHandler):
                 since_id = 0
             status_data = GLOBAL_TELEMETRY_ENGINE.get_status(since_id=since_id)
             self.send_json_response(status_data)
+            return
+
+        # 6.52. API REST: Telemetria UWB v2 (contrato v2.3.2, §14) — só leitura
+        if path == "/api/v2/telemetry/status":
+            self.send_json_response(TELEMETRY_V2_HUB.api_status())
+            return
+
+        if path == "/api/v2/telemetry/premissas":
+            self.send_json_response(TELEMETRY_V2_HUB.api_premissas())
+            return
+
+        if path == "/api/v2/telemetry/e8":
+            self.send_json_response(TELEMETRY_V2_HUB.e8_relatorio())
+            return
+
+        if path == "/api/v2/telemetry/e9":
+            self.send_json_response(TELEMETRY_V2_HUB.e9_relatorio())
+            return
+
+        if path == "/api/v2/telemetry/balanco":
+            query = urllib.parse.parse_qs(url.query)
+            try:
+                emissor = int(query.get("emissor", [""])[0], 0)
+                recetor = int(query.get("recetor", [""])[0], 0)
+                limit = int(query.get("limit", ["50"])[0])
+            except (ValueError, TypeError):
+                self.send_json_response({"status": "error",
+                                         "message": "Parâmetros 'emissor' e 'recetor' obrigatórios (ex.: 0x0001)"}, 400)
+                return
+            self.send_json_response(TELEMETRY_V2_HUB.api_balanco(emissor, recetor, limit=max(1, min(limit, 500))))
             return
 
         # 6.55. API REST: Captura Silenciosa da UART — estado, listagem e download
@@ -5007,6 +5104,85 @@ class SwarmLocHttpHandler(http.server.BaseHTTPRequestHandler):
             return
 
         # 0.3 API REST: Enviar Comando Série para Nós UWB
+        # Telemetria v2: operação dos ensaios E8/E9 (§16). Registos explícitos do operador; nunca
+        # automáticos. Só no ambiente onde o ensaio é conduzido.
+        if path.startswith("/api/v2/telemetry/e8/") or path.startswith("/api/v2/telemetry/e9/"):
+            content_length = int(self.headers.get("Content-Length", 0))
+            body = self.rfile.read(content_length) if content_length > 0 else b"{}"
+            try:
+                payload = json.loads(body.decode("utf-8") or "{}")
+            except Exception:
+                self.send_json_response({"status": "error", "message": "JSON inválido"}, 400)
+                return
+            if SWARMLOC_V2_OP_TOKEN is None:
+                self.send_json_response({"status": "error", "message":
+                    "operações E8/E9 desativadas: SWARMLOC_V2_OP_TOKEN não definido no servidor"}, 403)
+                return
+            import hmac
+            if not hmac.compare_digest(str(self.headers.get("X-SwarmLoc-Token", "")), SWARMLOC_V2_OP_TOKEN):
+                self.send_json_response({"status": "error", "message": "token de operação inválido"}, 403)
+                return
+            try:
+                # Operações que alteram as premissas exigem confirmação explícita no corpo.
+                if path != "/api/v2/telemetry/e8/iniciar" and payload.get("confirmar") is not True:
+                    raise ValueError("operação que altera as premissas: exige \"confirmar\": true")
+                if "Lambda_s" in payload:
+                    raise ValueError("Λ não é escolhido pelo operador: Λ = max(2·max λ̂, 200 ms) (§16 E9)")
+                if path == "/api/v2/telemetry/e8/iniciar":
+                    res = TELEMETRY_V2_HUB.e8_iniciar(str(payload["id"]), str(payload["data"]))
+                elif path == "/api/v2/telemetry/e8/registar":
+                    res = {"estado_H_cancel": TELEMETRY_V2_HUB.e8_registar(payload.get("decisao_saida"))}
+                elif path == "/api/v2/telemetry/e9/registar":
+                    res = TELEMETRY_V2_HUB.e9_registar(str(payload["id"]), str(payload["data"]),
+                                                       str(payload["config_host"]))
+                elif path == "/api/v2/telemetry/e9/invalidar":
+                    if not str(payload.get("motivo", "")).strip():
+                        raise ValueError("invalidar o E9 exige 'motivo' (ex.: mudança de host)")
+                    TELEMETRY_V2_HUB.premissas.invalidar_e9(str(payload["motivo"]))
+                    res = TELEMETRY_V2_HUB.premissas.snapshot()["H_lambda"]
+                else:
+                    self.send_json_response({"status": "error", "message": "rota desconhecida"}, 404)
+                    return
+            except (KeyError, ValueError) as e:
+                self.send_json_response({"status": "error", "message": f"pedido inválido: {e}"}, 400)
+                return
+            self.send_json_response({"status": "success", "resultado": res})
+            return
+
+        # Sondagem ATIVA da identidade dos módulos: escreve "\r\ni\r\nl\r\n" a 115200 baud em cada
+        # porta pedida. Só por pedido explícito; nunca em portas já ligadas à aquisição.
+        if path == "/api/modules/probe":
+            content_length = int(self.headers.get("Content-Length", 0))
+            body = self.rfile.read(content_length) if content_length > 0 else b"{}"
+            try:
+                payload = json.loads(body.decode("utf-8") or "{}")
+            except Exception:
+                self.send_json_response({"status": "error", "message": "JSON inválido"}, 400)
+                return
+            if payload.get("confirmar") is not True:
+                self.send_json_response({"status": "error", "message":
+                    "a sondagem envia comandos UART aos módulos: exige \"confirmar\": true"}, 400)
+                return
+            ports = payload.get("ports")
+            if not isinstance(ports, list) or not ports:
+                self.send_json_response({"status": "error", "message": "'ports' (lista) obrigatório"}, 400)
+                return
+            results = []
+            for dev in ports:
+                dev = str(dev)
+                if dev in GLOBAL_TELEMETRY_ENGINE.active_serials:
+                    results.append({"device": dev, "sondado": False, "motivo": "porta em aquisição"})
+                    continue
+                cached = MODULE_IDENTITY_CACHE.get(dev)
+                if cached and cached.get("node_id") and cached.get("role"):
+                    # probe_module_identity devolve a cache sem abrir a porta neste caso
+                    results.append(dict(cached, sondado=False, motivo="identidade completa em cache"))
+                    continue
+                ident = probe_module_identity(dev)
+                results.append(dict(ident, sondado=True))
+            self.send_json_response({"status": "success", "resultados": results})
+            return
+
         if path == "/api/live/command":
             content_length = int(self.headers.get("Content-Length", 0))
             body = self.rfile.read(content_length) if content_length > 0 else b"{}"
@@ -5342,7 +5518,7 @@ class SwarmLocHttpHandler(http.server.BaseHTTPRequestHandler):
 
         self.send_error(404, "Recurso não encontrado")
 
-def start_web_server(port=8080, initial_files=None):
+def start_web_server(port=8080, initial_files=None, host="0.0.0.0"):
     """Inicia o servidor Web com suporte a catálogo e análise científica de ensaios para SSH."""
     organize_existing_files_into_subdirs()
     if initial_files:
@@ -5354,8 +5530,8 @@ def start_web_server(port=8080, initial_files=None):
         scan_server_directory_files()
     rebuild_trials_database()
 
-    host = "0.0.0.0"
     server = http.server.ThreadingHTTPServer((host, port), SwarmLocHttpHandler)
+    print(f"[SERVIDOR] A escutar em {host}:{port}")
 
     ip = "localhost"
     try:
@@ -5454,6 +5630,8 @@ def main():
     parser.add_argument("--ref", type=float, default=None, help="Distância real de referência em metros")
     parser.add_argument("--cli", action="store_true", help="Forçar execução em modo terminal sem abrir GUI nem Web")
     parser.add_argument("--web", action="store_true", help="Forçar abertura do servidor Web GUI")
+    parser.add_argument("--host", default="0.0.0.0",
+                        help="Endereço de escuta do servidor Web (padrão: 0.0.0.0; ambiente de teste: 127.0.0.1)")
     parser.add_argument("--baud", type=int, default=460800,
                         help="Baud por omissão da UART para conexões sem baud explícito (115200/230400/460800/921600; padrão oficial: 460800 — 921600 satura o J-Link OB do COM14)")
     args = parser.parse_args()
@@ -5475,7 +5653,7 @@ def main():
                 sys.exit(1)
         run_cli(args.inputs, args.ref, args.output)
     else:
-        start_web_server(port=args.port, initial_files=args.inputs)
+        start_web_server(port=args.port, initial_files=args.inputs, host=args.host)
 
 if __name__ == "__main__":
     main()

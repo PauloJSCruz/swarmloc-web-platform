@@ -47,6 +47,15 @@ FRAME_SIZE = 7
 # o parser desmultiplexar os dois sem ambiguidade.
 MINI_SYNC_BYTE = 0xA6
 MINI_FRAME_SIZE = 16
+# Telemetria v2 (contrato v2.3.2, §2/§12): magic 0xA8, frames de comprimento variável com CRC-16.
+try:
+    from telemetry_v2 import (V2_MAGIC, V2_VERSION, TYPE_RX, TYPE_STATE, TYPE_EVENT, LEN_RX,
+                              LEN_EVENT, STATE_BASE_LEN, STATE_ENTRY_LEN, STATE_N_MIN, STATE_N_MAX,
+                              V2_MAX_LEN, crc16_ccitt_false, decode_v2_frame)
+except ImportError:  # pragma: no cover - import como pacote
+    from python.telemetry_v2 import (V2_MAGIC, V2_VERSION, TYPE_RX, TYPE_STATE, TYPE_EVENT, LEN_RX,
+                                     LEN_EVENT, STATE_BASE_LEN, STATE_ENTRY_LEN, STATE_N_MIN,
+                                     STATE_N_MAX, V2_MAX_LEN, crc16_ccitt_false, decode_v2_frame)
 NOMINAL_CADENCE_US = 1825     # ~547.95 Hz (cadência nominal física Master DW3000)
 INVALID_DIST_SENTINEL = -32768 # Valor sentinel para medição inválida (0x8000)
 MIN_PHYSICAL_DIST_M = -20.0    # Limite físico inferior aceitável (m)
@@ -466,15 +475,93 @@ class BinaryStreamParser:
         self.mini_frames_ok = 0      # frames mínimos 16B (0xA6) com checksum válido
         self.csum_resyncs = 0        # nº de ressincronizações por checksum inválido num 0xA5/0xA6
         self.resync_bytes = 0        # bytes descartados durante ressincronização binária
+        # Telemetria v2 (§12; contagens separadas exigidas pelo T6). Um candidato é um 0xA8 em
+        # buf[0] sobre o qual o parser tomou uma decisão (aceite ou rejeitado).
+        self.v2_candidates = 0       # candidatos 0xA8 decididos
+        self.v2_struct_reject = 0    # rejeitados por estrutura (versão, tipo, len, n_slots)
+        self.v2_crc_fail = 0         # rejeitados por CRC (nome da especificação, §12 passo 5)
+        self.v2_frames_ok = 0        # aceites (estrutura + CRC)
+
+    def _v2_reject(self, by_crc: bool) -> None:
+        self.v2_candidates += 1
+        if by_crc:
+            self.v2_crc_fail += 1
+        else:
+            self.v2_struct_reject += 1
+        self.resync_bytes += 1
+        del self.buffer[:1]          # §12: avançar 1 byte
+
+    def _v2_step(self):
+        """Um passo do algoritmo §12 com buf[0] = 0xA8.
+        Devolve 'wait' (faltam bytes), 'next' (rejeitado, 1 byte avançado) ou o V2Frame aceite."""
+        buf = self.buffer
+        if len(buf) < 4:
+            return 'wait'                                  # passo 2: esperar 4 bytes
+        tv = buf[3]
+        ftype, ver = tv >> 4, tv & 0x0F
+        if ver != V2_VERSION or ftype not in (TYPE_RX, TYPE_STATE, TYPE_EVENT):
+            self._v2_reject(False)
+            return 'next'
+        length = buf[1] | (buf[2] << 8)
+        if ftype == TYPE_RX and length != LEN_RX:          # passo 3
+            self._v2_reject(False)
+            return 'next'
+        if ftype == TYPE_EVENT and length != LEN_EVENT:
+            self._v2_reject(False)
+            return 'next'
+        if ftype == TYPE_STATE:
+            lo = STATE_BASE_LEN + STATE_ENTRY_LEN * STATE_N_MIN
+            hi = STATE_BASE_LEN + STATE_ENTRY_LEN * STATE_N_MAX
+            if not (lo <= length <= hi) or (length - STATE_BASE_LEN) % STATE_ENTRY_LEN != 0:
+                self._v2_reject(False)
+                return 'next'
+            if len(buf) >= 61:                             # n lido no offset 60 quando chegar
+                n = buf[60]
+                if not (STATE_N_MIN <= n <= STATE_N_MAX) or length != STATE_BASE_LEN + STATE_ENTRY_LEN * n:
+                    self._v2_reject(False)
+                    return 'next'
+        if length > V2_MAX_LEN:                            # defensivo; já excluído acima
+            self._v2_reject(False)
+            return 'next'
+        if len(buf) < length:
+            return 'wait'                                  # passo 4: esperar len bytes (≤ 512)
+        crc = buf[length - 2] | (buf[length - 1] << 8)
+        if crc16_ccitt_false(buf[1:length - 2]) != crc:    # passo 5
+            self._v2_reject(True)
+            return 'next'
+        raw = bytes(buf[:length])
+        frame = decode_v2_frame(raw)
+        if frame is None:                                  # não deve acontecer (mesmas regras)
+            self._v2_reject(False)
+            return 'next'
+        frame.t_host_ns = time.perf_counter_ns()           # T(x), §9.4: no aceite pelo parser
+        del buf[:length]
+        self.v2_candidates += 1
+        self.v2_frames_ok += 1
+        return frame
+
+    def v2_counters(self) -> Dict[str, int]:
+        return {"v2_candidates": self.v2_candidates, "v2_struct_reject": self.v2_struct_reject,
+                "v2_crc_fail": self.v2_crc_fail, "v2_frames_ok": self.v2_frames_ok}
 
     def feed(self, chunk: bytes) -> Generator[Tuple[str, Any], None, None]:
         """
         Alimenta o parser com um novo bloco de bytes da porta série ou socket.
-        Produz tuplos ('binary', BinaryTdoaFrame) ou ('ascii', str).
+        Produz tuplos ('binary', BinaryTdoaFrame), ('mini', BinaryMiniFrame),
+        ('v2', V2Frame) ou ('ascii', str).
         """
         self.buffer.extend(chunk)
 
         while len(self.buffer) > 0:
+            if self.buffer[0] == V2_MAGIC:
+                res = self._v2_step()
+                if res == 'wait':
+                    break
+                if res == 'next':
+                    continue
+                yield ('v2', res)
+                continue
+
             if self.buffer[0] == SYNC_BYTE:
                 if len(self.buffer) < FRAME_SIZE:
                     break  # Aguarda bytes adicionais para completar o frame
@@ -524,10 +611,12 @@ class BinaryStreamParser:
                     del self.buffer[:1]
                     continue
 
-            # Processamento de texto ASCII: procurar fim de linha ou próximo sync (0xA5 ou 0xA6)
+            # Processamento de texto ASCII: procurar fim de linha ou próximo sync (0xA5, 0xA6 ou,
+            # §12 passo 1, 0xA8 da telemetria v2)
             next_a5 = self.buffer.find(b"\xA5")
             next_a6 = self.buffer.find(b"\xA6")
-            _syncs = [i for i in (next_a5, next_a6) if i != -1]
+            next_a8 = self.buffer.find(b"\xA8")
+            _syncs = [i for i in (next_a5, next_a6, next_a8) if i != -1]
             next_sync = min(_syncs) if _syncs else -1
             next_nl = self.buffer.find(b"\n")
 
