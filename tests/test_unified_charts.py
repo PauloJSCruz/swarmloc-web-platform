@@ -22,16 +22,22 @@ class TestUnifiedChartsArchitecture(unittest.TestCase):
         self.unified_js = (WEB_DIR / "unified_chart.js").read_text(encoding="utf-8")
         self.app_js = (WEB_DIR / "app.js").read_text(encoding="utf-8")
 
-    def test_01_exactly_two_canvas_elements_in_app(self):
-        """Requisito 1: Devem existir apenas dois gráficos na aplicação (Live e Análises)."""
-        canvases = re.findall(r'<canvas[^>]*id=[\"\']([^\"\']+)[\"\'][^>]*>', self.index_html)
-        self.assertEqual(
-            len(canvases),
-            2,
-            f"Devem existir exatamente 2 elementos <canvas> na aplicação, encontrados {len(canvases)}: {canvases}"
-        )
+    def test_01_canonical_canvas_elements_in_app(self):
+        """Requisito 1: Os gráficos canónicos (Live e Análises) mais o gráfico de barras de distância live.
+
+        Os dois motores pesados UnifiedUwbChart (analysis-chart, live-chart) continuam únicos;
+        o live-distance-bars-canvas é um gráfico leve de barras, independente e sem Chart.js.
+        """
+        canvases = set(re.findall(r'<canvas[^>]*id=[\"\']([^\"\']+)[\"\'][^>]*>', self.index_html))
+        allowed = {"analysis-chart", "live-chart", "live-distance-bars-canvas"}
         self.assertIn("analysis-chart", canvases, "O gráfico de análises (analysis-chart) deve existir")
         self.assertIn("live-chart", canvases, "O gráfico live (live-chart) deve existir")
+        self.assertIn("live-distance-bars-canvas", canvases, "O gráfico de barras de distância live deve existir")
+        self.assertEqual(
+            canvases - allowed,
+            set(),
+            f"Canvas inesperado em index.html (apenas {sorted(allowed)} são permitidos): {sorted(canvases - allowed)}"
+        )
 
     def test_02_unified_chart_script_included_and_reused(self):
         """Requisito 2: Uma única implementação reutilizável incluída em index.html e partilhada."""
@@ -154,6 +160,14 @@ class TestUnifiedChartsArchitecture(unittest.TestCase):
         self.assertIn("hideAllLinks", self.unified_js, "Estado hideAllLinks ('Nenhum') deve ser suportado em matchesFilters")
         self.assertIn("['0001', '0002', '0003', '0004', '0005', '0006']", self.unified_js, "getAvailableRfPairs deve incluir todos os 6 nós da topologia")
         self.assertIn("window.LiveState.nodes", self.unified_js, "getAvailableRfPairs deve consultar também window.LiveState.nodes")
+
+    def test_09_rotation_invariant_scope_and_strict_catalog(self):
+        """Requisito 9: Invariância à rotação de Master na janela temporal (scope padrão 'all',
+        paleta determinística PAIR_PALETTES para os 15 pares e rejeição de nós fantasma fora de 0001..0006)."""
+        self.assertIn("VALID_SWARM_NODES_SET = new Set(['0001', '0002', '0003', '0004', '0005', '0006'])", self.unified_js)
+        self.assertIn("PAIR_PALETTES", self.unified_js)
+        self.assertIn("scope: 'all'", self.unified_js, "O scope padrão deve ser 'all' para não apagar o histórico de 60s durante a rotação de Master")
+        self.assertIn("fastFilteredCount", self.unified_js, "O contador totalFiltered deve contabilizar corretamente as amostras dos channelBuffers em modo Live")
 
 
 if __name__ == "__main__":

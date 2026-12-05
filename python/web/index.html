@@ -41,6 +41,10 @@
                 2. Telemetria Live
                 <span class="live-pulse-badge offline" id="nav-live-badge">OFFLINE</span>
             </button>
+            <button class="nav-btn" data-view="live-uwb" onclick="window.location.href='/web/acquisition_live.html'" id="nav-btn-live-uwb" title="Abrir a nova página dedicada de Monitorização UWB em tempo real">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="2"></circle><path d="M16.24 7.76a6 6 0 0 1 0 8.48M7.76 16.24a6 6 0 0 1 0-8.48M19.07 4.93a10 10 0 0 1 0 14.14M4.93 19.07a10 10 0 0 1 0-14.14"></path></svg>
+                Monitorização UWB
+            </button>
             <button class="nav-btn" data-view="docs" onclick="switchView('docs')" id="nav-btn-docs" title="Documentação Interativa de Código, Doxygen e Grafos AST">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"></path><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"></path></svg>
                 3. Documentação
@@ -611,13 +615,12 @@
                         <select id="live-port-select" class="input-select" style="min-width: 180px; font-size: 11px; padding: 3px 6px; height: 26px;" onchange="onLivePortSelectChange()">
                             <option value="all" selected>Todas as Portas (Master + Slaves)</option>
                         </select>
-                        <select id="live-baud-select" class="input-select" style="width: 80px; font-size: 11px; padding: 3px 4px; height: 26px;">
-                            <option value="115200" selected>115200</option>
-                            <option value="1000000">1M (1000k)</option>
-                            <option value="9600">9600</option>
-                            <option value="230400">230400</option>
-                            <option value="460800">460800</option>
-                            <option value="921600">921600</option>
+                        <select id="live-baud-select" class="input-select" style="width: 140px; font-size: 11px; padding: 3px 4px; height: 26px;" title="Baud da UART (firmware + J-Link têm de usar o MESMO). Padrão adotado: 460800 (enxame validado limpo, 4,4× de margem). 921600 foi testado mas o J-Link OB do COM14 satura o USB CDC e corrompe bytes.">
+                            <option value="115200">115200 · 1,10×</option>
+                            <option value="230400">230400 · 2,2×</option>
+                            <option value="460800" selected>460800 · padrão (4,4×)</option>
+                            <option value="921600">921600 · evitar (COM14 satura)</option>
+                            <option value="1000000">1M · evitar</option>
                         </select>
                         <button id="btn-live-toggle" class="btn btn-primary btn-xs" onclick="toggleLiveConnection()" style="height: 26px; padding: 0 10px; font-weight: 600;">
                             <span id="btn-live-toggle-text">Conectar</span>
@@ -799,6 +802,124 @@
                 </div>
             </div>
 
+            <!-- C0.9. Captura Silenciosa da UART (gravação crua byte-a-byte para reprodução fiel) -->
+            <div class="card" id="live-raw-capture-card" style="margin-bottom: 14px; padding: 10px 14px; border: 1px solid rgba(251, 191, 36, 0.32); border-radius: 10px; background: linear-gradient(180deg, rgba(23, 20, 10, 0.92) 0%, rgba(15, 12, 6, 0.96) 100%); box-shadow: 0 10px 30px -8px rgba(0, 0, 0, 0.5), 0 0 1px 1px rgba(251, 191, 36, 0.12);">
+                <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
+                    <div style="display:flex; align-items:center; gap:8px;">
+                        <span style="display:inline-flex; align-items:center; justify-content:center; width:26px; height:26px; border-radius:6px; background:rgba(251,191,36,0.12); border:1px solid rgba(251,191,36,0.3); color:#fbbf24;">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" style="width:14px;height:14px;"><circle cx="12" cy="12" r="9"></circle><circle cx="12" cy="12" r="3.2" fill="currentColor" stroke="none"></circle></svg>
+                        </span>
+                        <div>
+                            <span style="font-size:12.5px; font-weight:800; color:#f8fafc; text-transform:uppercase; letter-spacing:0.6px;">
+                                Captura Silenciosa da UART
+                            </span>
+                            <span style="font-size:10px; color:#94a3b8; font-weight:500; margin-left:8px;">
+                                Grava os bytes crus exatamente como chegam, com tempo por chunk — para reprodução fiel (sem atrasos, sem extrapolações)
+                            </span>
+                        </div>
+                    </div>
+                    <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                        <label style="display:inline-flex; align-items:center; gap:5px; font-size:10.5px; color:#cbd5e1; font-family:var(--font-mono); cursor:pointer;" title="Modo cru: a app apenas recebe e grava, saltando todo o processamento/visualização para máxima fidelidade e zero atraso">
+                            <input type="checkbox" id="raw-capture-only-chk" checked> só receber e guardar
+                        </label>
+                        <button id="btn-raw-capture-toggle" class="btn btn-secondary btn-xs" onclick="toggleRawUartCapture()" style="border-color: rgba(251, 191, 36, 0.5); color: #fbbf24; font-weight:700; height:26px;">
+                            ⏺ Iniciar Captura
+                        </button>
+                        <button id="btn-raw-captures-list" class="btn btn-secondary btn-xs" onclick="openRawCapturesModal()" style="border-color: rgba(148,163,184,0.4); color:#cbd5e1; height:26px;">
+                            📂 Capturas <span id="raw-captures-count-badge" class="badge-count" style="display:none; font-size:10px; background:#fbbf24; color:#000; padding:1px 5px; border-radius:10px; margin-left:3px; font-weight:700;">0</span>
+                        </button>
+                    </div>
+                </div>
+                <div id="raw-capture-status-bar" style="display:none; margin-top:8px; padding:6px 10px; background:rgba(251,191,36,0.08); border:1px solid rgba(251,191,36,0.25); border-radius:6px; font-family:var(--font-mono); font-size:11px; color:#fcd34d; align-items:center; gap:14px; flex-wrap:wrap;">
+                    <span style="display:inline-flex; align-items:center; gap:5px;"><span id="raw-capture-rec-dot" style="display:inline-block; width:9px; height:9px; border-radius:50%; background:#f87171; box-shadow:0 0 8px #f87171;"></span><strong>A GRAVAR</strong></span>
+                    <span>⏱️ <strong id="raw-capture-dur">0.0 s</strong></span>
+                    <span>💾 <strong id="raw-capture-bytes">0 B</strong></span>
+                    <span>📦 <strong id="raw-capture-chunks">0</strong> chunks</span>
+                    <span>⚡ <strong id="raw-capture-rate">0 B/s</strong></span>
+                    <span id="raw-capture-mode-tag" style="color:#94a3b8;"></span>
+                    <span id="raw-capture-file" style="color:#94a3b8; margin-left:auto;"></span>
+                </div>
+            </div>
+
+            <!-- C0.95. Saúde da Aquisição — perda de dados por porta (localização firmware vs PC) -->
+            <div class="card" id="live-acq-health-card" style="margin-bottom: 14px; padding: 10px 14px; border: 1px solid rgba(94, 234, 212, 0.30); border-radius: 10px; background: linear-gradient(180deg, rgba(8, 23, 22, 0.94) 0%, rgba(5, 15, 15, 0.97) 100%); box-shadow: 0 10px 30px -8px rgba(0, 0, 0, 0.5), 0 0 1px 1px rgba(94, 234, 212, 0.12);">
+                <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
+                    <div style="display:flex; align-items:center; gap:8px;">
+                        <span style="display:inline-flex; align-items:center; justify-content:center; width:26px; height:26px; border-radius:6px; background:rgba(94,234,212,0.12); border:1px solid rgba(94,234,212,0.3); color:#5eead4;">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" style="width:14px;height:14px;"><path d="M3 12h4l2 6 4-14 2 8h6"></path></svg>
+                        </span>
+                        <div>
+                            <span style="font-size:12.5px; font-weight:800; color:#f8fafc; text-transform:uppercase; letter-spacing:0.6px;">
+                                Saúde da Aquisição — Perda de Dados
+                            </span>
+                            <span style="font-size:10px; color:#94a3b8; font-weight:500; margin-left:8px;">
+                                Integridade de bytes por porta (ressync de checksum + fila) → prova se o PC perde dados
+                            </span>
+                        </div>
+                    </div>
+                    <span id="acq-health-verdict" class="badge" style="font-family:var(--font-mono); font-size:10.5px; font-weight:800; padding:3px 9px; border-radius:6px; background:rgba(148,163,184,0.12); color:#94a3b8; border:1px solid rgba(148,163,184,0.3);">— sem dados —</span>
+                </div>
+                <div style="margin-top:8px; overflow-x:auto;">
+                    <table style="width:100%; border-collapse:collapse; font-family:var(--font-mono); font-size:11px;">
+                        <thead>
+                            <tr style="color:#94a3b8; text-align:right; border-bottom:1px solid rgba(255,255,255,0.08);">
+                                <th style="text-align:left; padding:3px 6px;">Porta</th>
+                                <th style="padding:3px 6px;" title="Frames 7B válidos recebidos (checksum OK)">Frames</th>
+                                <th style="padding:3px 6px;" title="Frames 7B por segundo nesta porta">Freq (fr/s)</th>
+                                <th style="padding:3px 6px;" title="Ressincronizações por checksum inválido = bytes perdidos/corrompidos no lado PC/driver. ESTE é o sinal fiável de perda.">Ressync PC</th>
+                                <th style="padding:3px 6px;" title="Esparsidade do contador global de beacon amostrado por porta — INFORMATIVO, não é perda de dados">Amostragem</th>
+                                <th style="padding:3px 6px;" title="Integridade do fluxo de bytes nesta porta">Estado</th>
+                            </tr>
+                        </thead>
+                        <tbody id="acq-health-tbody">
+                            <tr><td colspan="6" style="padding:8px 6px; color:#64748b; text-align:center;">A aguardar telemetria binária 7B…</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+                <div id="acq-health-footer" style="margin-top:6px; font-size:10px; color:#64748b;"></div>
+            </div>
+
+            <!-- C0.97. Frame Mínimo 0xA6 — telemetria compacta (protocolo + TL/TG + seq + dist + nó) -->
+            <div class="card" id="live-mini-frame-card" style="margin-bottom: 14px; padding: 10px 14px; border: 1px solid rgba(168, 85, 247, 0.30); border-radius: 10px; background: linear-gradient(180deg, rgba(20, 12, 28, 0.94) 0%, rgba(12, 7, 18, 0.97) 100%); box-shadow: 0 10px 30px -8px rgba(0, 0, 0, 0.5), 0 0 1px 1px rgba(168, 85, 247, 0.12);">
+                <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
+                    <div style="display:flex; align-items:center; gap:8px;">
+                        <span style="display:inline-flex; align-items:center; justify-content:center; width:26px; height:26px; border-radius:6px; background:rgba(168,85,247,0.12); border:1px solid rgba(168,85,247,0.3); color:#c084fc;">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" style="width:14px;height:14px;"><rect x="3" y="4" width="18" height="6" rx="1"></rect><rect x="3" y="14" width="18" height="6" rx="1"></rect></svg>
+                        </span>
+                        <div>
+                            <span style="font-size:12.5px; font-weight:800; color:#f8fafc; text-transform:uppercase; letter-spacing:0.6px;">
+                                Frame Mínimo 0xA6 — Telemetria Compacta
+                            </span>
+                            <span style="font-size:10px; color:#94a3b8; font-weight:500; margin-left:8px;">
+                                Só o essencial 1:1 do hardware: protocolo · tempos medidos (TL/TG) · sequência · distância · ID do módulo
+                            </span>
+                        </div>
+                    </div>
+                    <span id="mini-frame-badge" style="font-family:var(--font-mono); font-size:10.5px; font-weight:800; padding:3px 9px; border-radius:6px; background:rgba(148,163,184,0.12); color:#94a3b8; border:1px solid rgba(148,163,184,0.3);">— sem frames 0xA6 —</span>
+                </div>
+                <div style="margin-top:8px; overflow-x:auto;">
+                    <table style="width:100%; border-collapse:collapse; font-family:var(--font-mono); font-size:11px;">
+                        <thead>
+                            <tr style="color:#94a3b8; text-align:right; border-bottom:1px solid rgba(255,255,255,0.08);">
+                                <th style="text-align:left; padding:3px 6px;">Porta</th>
+                                <th style="text-align:left; padding:3px 6px;" title="ID do módulo (byte 1 do frame)">Nó</th>
+                                <th style="text-align:left; padding:3px 6px;" title="bit2 das flags: TWR ou TDoA">Protocolo</th>
+                                <th style="padding:3px 6px;" title="Número de sequência (uint16)">Seq</th>
+                                <th style="padding:3px 6px;" title="Distância medida (int16 mm); -32768 = inválida">Dist</th>
+                                <th style="padding:3px 6px;" title="Tempo LOCAL de hardware (uint32 µs)">TL (µs)</th>
+                                <th style="padding:3px 6px;" title="Tempo GLOBAL de hardware sincronizado (uint32 µs)">TG (µs)</th>
+                                <th style="padding:3px 6px;" title="Nº de frames 0xA6 recebidos nesta porta">N</th>
+                                <th style="padding:3px 6px;" title="Idade da última medição">Idade</th>
+                            </tr>
+                        </thead>
+                        <tbody id="mini-frame-tbody">
+                            <tr><td colspan="9" style="padding:8px 6px; color:#64748b; text-align:center;">A aguardar frames 0xA6 dos Slaves…</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+                <div id="mini-frame-footer" style="margin-top:6px; font-size:10px; color:#64748b;"></div>
+            </div>
+
             <!-- C1. Gráfico Live Unificado -->
             <div class="card" id="live-chart-card" style="margin-bottom: 14px; padding: 10px 14px; border: 1px solid rgba(56, 189, 248, 0.28); border-radius: 10px; background: linear-gradient(180deg, rgba(15, 23, 42, 0.95) 0%, rgba(10, 15, 30, 0.98) 100%); box-shadow: 0 10px 30px -8px rgba(0, 0, 0, 0.5), 0 0 1px 1px rgba(56, 189, 248, 0.15);">
                 <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:8px; padding-bottom:6px; border-bottom:1px solid rgba(255,255,255,0.08);">
@@ -836,6 +957,36 @@
 
                 <!-- Faixa de Estatísticas Instantâneas Estruturada -->
                 <div id="live-chart-stats-strip" class="live-stats-strip-container" style="margin-top:6px;"></div>
+            </div>
+
+            <!-- C1.4. Gráfico Live: Coerência dos Links RF (mini-séries com μ ± σ, por par de nós) -->
+            <div class="card" id="live-distance-bars-card" style="margin-bottom: 14px; padding: 10px 14px; border: 1px solid rgba(16, 185, 129, 0.3); border-radius: 10px; background: linear-gradient(180deg, rgba(15, 23, 42, 0.95) 0%, rgba(10, 15, 30, 0.98) 100%); box-shadow: 0 10px 30px -8px rgba(0, 0, 0, 0.5), 0 0 1px 1px rgba(16, 185, 129, 0.12);">
+                <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:8px; padding-bottom:6px; border-bottom:1px solid rgba(255,255,255,0.08);">
+                    <div style="display:flex; align-items:center; gap:8px;">
+                        <span style="display:inline-flex; align-items:center; justify-content:center; width:26px; height:26px; border-radius:6px; background:rgba(16,185,129,0.12); border:1px solid rgba(16,185,129,0.3); color:#34d399; box-shadow:0 0 10px rgba(16,185,129,0.2);">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" style="width:14px;height:14px;"><path d="M3 3v18h18"></path><path d="M19 9l-5 5-4-4-3 3"></path></svg>
+                        </span>
+                        <div>
+                            <span style="font-size:12.5px; font-weight:800; color:#f8fafc; text-transform:uppercase; letter-spacing:0.6px; display:inline-block;">
+                                Coerência dos Links RF — Distância 1D ao Vivo
+                            </span>
+                            <span style="font-size:10px; color:#94a3b8; font-weight:500; margin-left:8px;">
+                                Série real dos últimos 10 s por par, com média μ, banda ±σ e nº de amostras — para avaliar estabilidade e fiabilidade
+                            </span>
+                        </div>
+                    </div>
+                    <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+                        <span style="display:inline-flex; align-items:center; gap:4px; font-size:9.5px; color:#94a3b8; font-family:var(--font-mono);"><span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:#34d399;"></span>σ&lt;30mm</span>
+                        <span style="display:inline-flex; align-items:center; gap:4px; font-size:9.5px; color:#94a3b8; font-family:var(--font-mono);"><span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:#fbbf24;"></span>σ&lt;150mm</span>
+                        <span style="display:inline-flex; align-items:center; gap:4px; font-size:9.5px; color:#94a3b8; font-family:var(--font-mono);"><span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:#f87171;"></span>σ&ge;150mm</span>
+                        <span id="live-dist-bars-count" style="font-size:10.5px; font-family:var(--font-mono); font-weight:700; color:#34d399;">0 / 15 links</span>
+                    </div>
+                </div>
+
+                <div style="position:relative; width:100%; padding:2px 2px 0;">
+                    <canvas id="live-distance-bars-canvas" style="width:100%; display:block;"></canvas>
+                </div>
+                <div id="live-dist-bars-sub" style="font-size:10px; color:#94a3b8; margin-top:4px; font-family:var(--font-mono);">A aguardar telemetria UART…</div>
             </div>
 
             <!-- C1.5. Tabela Dinâmica do Enxame: Rotação de Master e Distâncias por Módulo (E8.45) -->
@@ -1196,7 +1347,8 @@
     <!-- Script Principal -->
     <script src="/web/sci_metrics.js?v=6.2_tdoa_interp_fix"></script>
     <script src="/web/unified_chart.js?v=6.8_total_page_freeze"></script>
-    <script src="/web/app.js?v=6.8_total_page_freeze"></script>
+    <script src="/web/live_distance_bars.js?v=2.1_coherence"></script>
+    <script src="/web/app.js?v=6.14_mini_frame_panel"></script>
 
     <!-- ========================================================================
          Modal de Gestão de Gravações de Stream de Telemetria (Live Sessions)

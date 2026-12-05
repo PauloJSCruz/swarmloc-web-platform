@@ -32,6 +32,7 @@ import csv
 import json
 import struct
 import bisect
+from collections import deque
 import argparse
 import datetime
 import math
@@ -226,8 +227,66 @@ def normalize_sequence_records(records: list) -> list:
 
     return records
 
+# Catálogo estrito de nós do enxame SwarmLoc (0x0001..0x0006) e broadcast (0xFFFF)
+VALID_SWARM_NODE_IDS = {0x0001, 0x0002, 0x0003, 0x0004, 0x0005, 0x0006}
+VALID_SWARM_DST_IDS = VALID_SWARM_NODE_IDS | {0xFFFF}
+VALID_SWARM_NODE_STRS = {f"0x{nid:04X}" for nid in VALID_SWARM_NODE_IDS}
+VALID_SWARM_DST_STRS = {f"0x{nid:04X}" for nid in VALID_SWARM_DST_IDS}
+
+
+def is_valid_54b_record_at(buf: bytes, off: int, check_frame_integrity: bool = True) -> bool:
+    """Valida se os 54 bytes em `buf[off:off+54]` formam um registo SWLB estruturalmente íntegro.
+    Rejeita imediata e estritamente qualquer `src_addr` fora de {0x0001..0x0006} ou `dst_addr`
+    fora de {0x0001..0x0006, 0xFFFF}, bem como frames desalinhadas durante perdas de bytes UART.
+    """
+    if off < 0 or off + RECORD_SIZE > len(buf):
+        return False
+    try:
+        (seq, timestamp_ms, src_addr, dst_addr, distance_mm,
+         dur_us, r_role, status, err_code,
+         t1_b, t2_b, t3_b, t4_b, t5_b, t6_b, drift_x100) = struct.unpack_from(RECORD_FORMAT, buf, off)
+    except struct.error:
+        return False
+
+    # 1. Validação estrita do catálogo de nós do enxame
+    if src_addr not in VALID_SWARM_NODE_IDS:
+        return False
+    if dst_addr not in VALID_SWARM_DST_IDS:
+        return False
+    if r_role not in (0, 1, 2):
+        return False
+    if status not in (0, 1, 2, 3, 4, 5):
+        return False
+    if err_code > 255:
+        return False
+
+    if check_frame_integrity:
+        # 2. Validação de invariantes físicos de frame (deteção de desync / bytes perdidos na UART)
+        if seq == 0 or seq > 50_000_000:
+            return False
+        if timestamp_ms > 172_800_000:  # máx 48h em ms
+            return False
+        if distance_mm < -100_000 or distance_mm > 500_000:
+            return False
+        if abs(drift_x100) > 5_000:  # |drift| <= 50.00 ppm
+            return False
+        # Num registo TDoA/OWR real do firmware (dst == 0xFFFF ou 0 < dur_us <= 5), t3..t6 são preenchidos
+        # a zeros (ou iguais a t1 em mocks sintéticos de teste). Se houver perda de bytes UART a meio
+        # do registo, os bytes do registo seguinte invadem t5/t6 de forma assimétrica (t3 == 0 mas t6 != 0).
+        is_tdoa = (dst_addr == 0xFFFF) or (0 < dur_us <= 5)
+        if is_tdoa:
+            z5 = b"\x00\x00\x00\x00\x00"
+            all_zero = (t3_b == z5 and t4_b == z5 and t5_b == z5 and t6_b == z5)
+            all_same_mock = (t3_b == t1_b and t4_b == t1_b and t5_b == t1_b and t6_b == t1_b)
+            if not (all_zero or all_same_mock):
+                return False
+
+    return True
+
+
 def parse_binary_data(data: bytes, filename: str = "dados.bin") -> tuple:
-    """Desempacota bytes binários no formato SWLB de 54B por registo."""
+    """Desempacota bytes binários no formato SWLB de 54B por registo com deteção de desync e
+    ressincronização byte-a-byte quando ocorrem perdas de bytes na captura UART."""
     if len(data) < HEADER_SIZE:
         return [], {}
 
@@ -237,12 +296,90 @@ def parse_binary_data(data: bytes, filename: str = "dados.bin") -> tuple:
 
     trial_key, trial_time_str = extract_trial_info(filename)
     role_str = "Master" if role == 1 else "Slave"
+
+    # Validação de integridade FNV-1a e marcador de rodapé ENDB na posição nominal
+    expected_payload_bytes = count * rec_size
+    expected_with_footer = HEADER_SIZE + expected_payload_bytes + 4
+    chk_valid = None
+    endb_valid = None
+    computed_chk = None
+
+    if len(data) >= HEADER_SIZE + expected_payload_bytes:
+        payload = data[HEADER_SIZE : HEADER_SIZE + expected_payload_bytes]
+        computed_chk = compute_fnv1a(payload)
+        chk_valid = (computed_chk == chk)
+
+        if len(data) >= expected_with_footer:
+            end_marker, = struct.unpack_from('<I', data, HEADER_SIZE + expected_payload_bytes)
+            endb_valid = (end_marker == SWARMLOC_BIN_END)
+        else:
+            endb_valid = False
+
+    # Determinar o limite real do payload binário:
+    # Se o ENDB não estiver na posição nominal (ex.: perda de bytes UART encurtou o stream e entrou
+    # texto ASCII da consola após o ENDB real), localizar o marcador ENDB real no buffer.
+    endb_bytes = struct.pack('<I', SWARMLOC_BIN_END)
+    actual_endb_offset = None
+    if endb_valid:
+        actual_endb_offset = HEADER_SIZE + expected_payload_bytes
+        payload_limit = actual_endb_offset
+    else:
+        found_endb = data.find(endb_bytes, HEADER_SIZE)
+        if found_endb != -1:
+            actual_endb_offset = found_endb
+            payload_limit = found_endb
+        else:
+            payload_limit = min(len(data), HEADER_SIZE + expected_payload_bytes)
+
+    # Ativar verificação estrita de invariantes de frame se o dump falhar FNV-1a ou ENDB nominal
+    strict_frame_check = not (chk_valid is True and endb_valid is True)
+
     records = []
     offset = HEADER_SIZE
+    desync_events = 0
+    discarded_bytes = 0
+    resync_details = []
 
-    for _ in range(count):
-        if offset + RECORD_SIZE > len(data):
-            break
+    while offset + RECORD_SIZE <= payload_limit and len(records) < count:
+        if not is_valid_54b_record_at(data, offset, check_frame_integrity=strict_frame_check):
+            desync_events += 1
+            desync_start = offset
+            resynced = False
+            # Procurar byte-a-byte o próximo alinhamento válido de 54B
+            search_off = offset + 1
+            while search_off + RECORD_SIZE <= payload_limit:
+                if is_valid_54b_record_at(data, search_off, check_frame_integrity=True):
+                    # Confirmar alinhamento verificando que o registo seguinte também é válido
+                    # ou que chegámos exatamente ao marcador ENDB (payload_limit)
+                    next_off = search_off + RECORD_SIZE
+                    if next_off == payload_limit or (
+                        next_off + RECORD_SIZE <= payload_limit
+                        and is_valid_54b_record_at(data, next_off, check_frame_integrity=True)
+                    ):
+                        skipped = search_off - desync_start
+                        discarded_bytes += skipped
+                        resync_details.append({
+                            "desync_offset": desync_start,
+                            "resync_offset": search_off,
+                            "discarded_bytes": skipped,
+                            "after_valid_records": len(records),
+                        })
+                        offset = search_off
+                        resynced = True
+                        break
+                search_off += 1
+
+            if not resynced:
+                # Sem ressincronização possível até ao fim do payload: descartar cauda corrompida
+                tail_skipped = payload_limit - desync_start
+                discarded_bytes += max(0, tail_skipped)
+                resync_details.append({
+                    "desync_offset": desync_start,
+                    "resync_offset": None,
+                    "discarded_bytes": max(0, tail_skipped),
+                    "after_valid_records": len(records),
+                })
+                break
 
         unpacked = struct.unpack_from(RECORD_FORMAT, data, offset)
         offset += RECORD_SIZE
@@ -317,34 +454,27 @@ def parse_binary_data(data: bytes, filename: str = "dados.bin") -> tuple:
         }
         records.append(rec)
 
-    # Validação de integridade FNV-1a e marcador de rodapé ENDB
-    expected_payload_bytes = count * rec_size
-    expected_with_footer = HEADER_SIZE + expected_payload_bytes + 4
-    chk_valid = None
-    endb_valid = None
-    computed_chk = None
-
-    if len(data) >= HEADER_SIZE + expected_payload_bytes:
-        payload = data[HEADER_SIZE : HEADER_SIZE + expected_payload_bytes]
-        computed_chk = compute_fnv1a(payload)
-        chk_valid = (computed_chk == chk)
-
-        if len(data) >= expected_with_footer:
-            end_marker, = struct.unpack_from('<I', data, HEADER_SIZE + expected_payload_bytes)
-            endb_valid = (end_marker == SWARMLOC_BIN_END)
-        else:
-            endb_valid = False
+    if desync_events > 0:
+        print(
+            f"[AVISO] Desync binário detetado em {filename}: {desync_events} evento(s), "
+            f"{discarded_bytes} bytes corrompidos descartados, {len(records)}/{count} registos íntegros recuperados."
+        )
 
     meta = {
         "filename": filename,
         "node_id": f"{node_id:04X}",
         "role": role_str,
         "record_count": len(records),
+        "header_record_count": count,
         "duration_ms": dur_ms,
         "checksum": f"0x{chk:08X}",
         "computed_checksum": f"0x{computed_chk:08X}" if computed_chk is not None else None,
         "checksum_valid": chk_valid,
         "end_marker_valid": endb_valid,
+        "actual_endb_offset": actual_endb_offset,
+        "desync_events": desync_events,
+        "discarded_bytes": discarded_bytes,
+        "resync_details": resync_details,
         "trial_id": trial_key,
         "trial_time": trial_time_str
     }
@@ -353,7 +483,7 @@ def parse_binary_data(data: bytes, filename: str = "dados.bin") -> tuple:
     return records, meta
 
 def parse_binary_file(filepath: str) -> tuple:
-    """Lê um ficheiro .bin do disco e grava automaticamente a versão .csv equivalente."""
+    """Lê um ficheiro .bin do disco e grava automaticamente a versão .csv equivalente (apenas registos íntegros)."""
     if not os.path.exists(filepath):
         return [], {}
     with open(filepath, "rb") as f:
@@ -365,8 +495,24 @@ def parse_binary_file(filepath: str) -> tuple:
 
     base_no_ext, _ = os.path.splitext(filepath)
     csv_out = f"{base_no_ext}.csv"
-    if not os.path.exists(csv_out) and records:
-        save_records_to_csv(records, meta, csv_out)
+    if records:
+        needs_write = not os.path.exists(csv_out)
+        if not needs_write and meta.get("desync_events", 0) > 0:
+            # Verificar se o CSV existente no disco foi gerado antes da proteção de desync
+            try:
+                with open(csv_out, "r", encoding="utf-8", errors="replace") as cf:
+                    head_lines = [cf.readline() for _ in range(12)]
+                declared_csv_recs = None
+                for hl in head_lines:
+                    if hl.startswith("# Records:"):
+                        declared_csv_recs = int(hl.split(":", 1)[1].strip())
+                        break
+                if declared_csv_recs != len(records):
+                    needs_write = True
+            except Exception:
+                needs_write = True
+        if needs_write:
+            save_records_to_csv(records, meta, csv_out)
 
     return records, meta
 
@@ -423,7 +569,24 @@ def parse_csv_file(filepath: str) -> tuple:
                     row_dict["round_duration_us"] = int(dur_str)
                 except ValueError:
                     row_dict["round_duration_us"] = 0
-                row_dict["packet_type"] = "TDOA" if (row_dict["round_duration_us"] <= 5) else "TWR"
+                # Validar catálogo de endereços src_addr e dst_addr para impedir poluição por linhas desalinhadas
+                raw_src = str(row_dict.get("src_addr", "")).strip().upper()
+                raw_dst = str(row_dict.get("dst_addr", "")).strip().upper()
+                if raw_src and not raw_src.startswith("0X"):
+                    raw_src = "0X" + raw_src.zfill(4)
+                if raw_dst and not raw_dst.startswith("0X"):
+                    raw_dst = "0X" + raw_dst.zfill(4)
+                try:
+                    src_int = int(raw_src, 16)
+                    dst_int = int(raw_dst, 16)
+                except ValueError:
+                    continue
+                if src_int not in VALID_SWARM_NODE_IDS or dst_int not in VALID_SWARM_DST_IDS:
+                    continue
+                row_dict["src_addr"] = f"0x{src_int:04X}"
+                row_dict["dst_addr"] = f"0x{dst_int:04X}"
+
+                row_dict["packet_type"] = "TDOA" if (row_dict["dst_addr"] == "0xFFFF" or row_dict["round_duration_us"] <= 5) else "TWR"
                 row_dict["source_file"] = fn
                 row_dict["trial_id"] = trial_key
                 row_dict["trial_time"] = trial_time_str
@@ -510,22 +673,32 @@ def parse_csv_file(filepath: str) -> tuple:
     return records, metadata
 
 def save_records_to_csv(records: list, meta: dict, output_csv: str):
-    """Guarda registos em ficheiro CSV padronizado."""
+    """Guarda apenas registos válidos em ficheiro CSV padronizado, garantindo coerência de # Records."""
     try:
+        clean_records = [
+            r for r in (records or [])
+            if str(r.get("src_addr", "")).upper() in {s.upper() for s in VALID_SWARM_NODE_STRS}
+            and str(r.get("dst_addr", "")).upper() in {s.upper() for s in VALID_SWARM_DST_STRS}
+        ]
         os.makedirs(os.path.dirname(os.path.abspath(output_csv)), exist_ok=True)
         with open(output_csv, "w", newline="", encoding="utf-8") as f:
             f.write("# SWARMLOC UWB CONVERTED DATASET\n")
             f.write(f"# Node_ID: {meta.get('node_id', '0000')}\n")
             f.write(f"# Role: {meta.get('role', 'Node')}\n")
-            f.write(f"# Records: {len(records)}\n")
+            f.write(f"# Records: {len(clean_records)}\n")
+            if meta.get("header_record_count") is not None and meta.get("header_record_count") != len(clean_records):
+                f.write(f"# Header_Declared_Records: {meta.get('header_record_count')}\n")
+            if meta.get("desync_events"):
+                f.write(f"# Desync_Events: {meta.get('desync_events')}\n")
+                f.write(f"# Discarded_Bytes: {meta.get('discarded_bytes', 0)}\n")
             f.write(f"# Duration_ms: {meta.get('duration_ms', 0)}\n")
             f.write(f"# Checksum: {meta.get('checksum', '0x0')}\n")
             f.write(f"# Trial_ID: {meta.get('trial_id', '')}\n")
-            if records:
-                keys = [k for k in records[0].keys() if k not in ["source_file", "trial_id", "trial_time"]]
+            if clean_records:
+                keys = [k for k in clean_records[0].keys() if k not in ["source_file", "trial_id", "trial_time"]]
                 writer = csv.DictWriter(f, fieldnames=keys, extrasaction="ignore")
                 writer.writeheader()
-                writer.writerows(records)
+                writer.writerows(clean_records)
     except Exception as e:
         print(f"[ERRO] Falha ao gravar CSV {output_csv}: {e}")
 
@@ -744,10 +917,12 @@ def compute_group_metrics(records: list, ref_distances: dict = None, default_ref
             "median_dt_ms": timing["dt_median_ms"],
             "jitter_ms": timing["jitter_ms"],
             "span_s": timing["span_s"],
-            "dropped_packets_rf": timing["dropped_packets_rf"],
+            # Gaps de seq = AMOSTRAGEM do contador global de beacon (decimacao), nao perda RF.
+            "beacon_sampling_gaps": timing["dropped_packets_rf"],
+            "dropped_packets_rf": 0,            # perda RF real nao mensuravel via seq decimado
             "duplicate_packets": timing.get("duplicate_packets", 0),
             "out_of_order_packets": timing.get("out_of_order_packets", 0),
-            "packet_loss_rate": timing["packet_loss_rate"],
+            "packet_loss_rate": 0.0,
             "algo_version": CANONICAL_ALGO_VERSION,
             "records": recs
         })
@@ -1096,7 +1271,9 @@ def analyze_dataset_subset(
     mean_drift = float(np.mean(drifts)) if len(groups) == 1 and drifts else (groups[0]["mean_drift"] if len(groups) == 1 else 0.0)
     mean_jitter = float(np.mean([g["std_mm"] for g in groups])) if groups else 0.0
     unique_nodes = len(set([r["src_addr"] for r in records if r.get("src_addr")] + [r["dst_addr"] for r in records if r.get("dst_addr") and r.get("dst_addr") != "0xFFFF"]))
-    dropped_total = sum(int(g.get("dropped_packets_rf", 0) or 0) for g in groups)
+    # Soma das lacunas de amostragem de beacon (informativo); a perda RF real nao
+    # e derivada dos gaps de seq num stream decimado (ver KPI mais abaixo).
+    dropped_total = sum(int(g.get("beacon_sampling_gaps", 0) or 0) for g in groups)
     dup_total = sum(int(g.get("duplicate_packets", 0) or 0) for g in groups)
     ooo_total = sum(int(g.get("out_of_order_packets", 0) or 0) for g in groups)
 
@@ -1126,7 +1303,17 @@ def analyze_dataset_subset(
         "total_samples": n_total,
         "valid_samples": n_ok,
         "invalid_samples": n_invalid,
-        "dropped_packets_rf": dropped_total,
+        # Lacunas no contador global de beacon: AMOSTRAGEM, nao perda RF. A telemetria
+        # regista uma fracao dos beacons emitidos (o contador avanca a centenas de Hz,
+        # a telemetria a dezenas), por isso os "gaps" de seq medem decimacao, nao perda.
+        # Alinhado com a camada de aquisicao (ver test_health_seq_gaps_are_informational_not_loss).
+        "beacon_sampling_gaps": dropped_total,
+        "beacon_sampling_pct": round(100.0 * n_total / (n_total + dropped_total), 2) if (n_total + dropped_total) > 0 else 0.0,
+        # Perda RF real: NAO e mensuravel a partir de telemetria decimada via gaps de seq.
+        # O sinal autoritativo de perda e a integridade de bytes (resyncs de checksum /
+        # queue drops) da camada de aquisicao (acquisition_health.pc_side_loss), nao o seq.
+        "dropped_packets_rf": 0,
+        "rf_loss_measurable": False,
         "duplicate_packets": dup_total,
         "out_of_order_packets": ooo_total,
         "success_rate": round(success_rate, 1),
@@ -1776,6 +1963,27 @@ class LiveTelemetryEngine:
         # Estado do frame MÍNIMO 0xA6 (16B) por porta: último {module_id, protocolo, seq,
         # dist, TL, TG, ...} descodificado. Aditivo ao 7B, não substitui nada.
         self.mini_frame_state = {}  # {port: {...}}
+        # Histórico 16B por módulo (Monitorização UWB, só leitura pela página):
+        #   mini_hist   — 1 frame 16B REAL a cada >= MINI_HIST_MIN_DT_S (subamostragem, sem
+        #                 interpolação), todos os estados de sync incluídos; ~180 s.
+        #   mini_recent — (epoch_host, sync_ok, dist_valid) de TODOS os frames 16B, ~3 s,
+        #                 para contagens exatas na janela curta do ranging operacional (F6).
+        self.mini_hist = {}         # {node_id: deque[dict]}
+        self.mini_recent = {}       # {node_id: deque[(epoch, sync_ok, dist_valid, is_twr)]}
+        #   mini_last        — último frame 16B RX (não TWR) por módulo + epochs da última
+        #                      confirmação sync_ok=1 e da última distância válida (P5).
+        #   mini_sync_events — transições do flag sync e lacunas de telemetria detetadas em
+        #                      TODOS os frames 16B RX, com o intervalo [último antes, primeiro depois] (P6).
+        self.mini_last = {}
+        self.mini_sync_events = deque(maxlen=500)
+        self._mini_evt_seq = 0
+        # Identidade da sequência de ids (mensagens e eventos): muda em cada arranque do processo
+        # (boot) e em cada clear_data(), quando os ids recomeçam. Os clientes que deduplicam por id
+        # usam-na para detetar o recomeço e não ignorar os ids novos (mais baixos).
+        import uuid
+        self._stream_boot = uuid.uuid4().hex[:12]
+        self._stream_seq = 0
+        self._stream_started_epoch = time.time()
         self.msg_counter = 0
         self.node_states = {}     # {node_id: {role, port, last_seen, last_dist_m, ...}}
         self.ref_distances = {}   # {node_id: ref_dist_m do ultimo TWR calibrado}
@@ -1824,7 +2032,14 @@ class LiveTelemetryEngine:
             "master_confirmed": False,
             "last_change_epoch": 0,
             "last_change_reason": "A aguardar telemetria UART",
-            "active_master_source": "TELEMETRIA_UART"
+            "active_master_source": "TELEMETRIA_UART",
+            # C-R1a: nível de identificação do Master atual e evidência que o originou.
+            #   "none"      — sem identificação
+            #   "candidate" — inferido de telemetria que não é um anúncio de liderança
+            #                 (ex.: linha [TDOA:TX] "emitido por Master"); NÃO confirmado
+            #   "confirmed" — anúncio [SWARM:ROLE] recebido do firmware
+            "master_identification": "none",
+            "master_source": None,
         }
 
         # Pré-inicializar nós simétricos do enxame SwarmLoc (sem papel fixo pré-assumido)
@@ -2139,6 +2354,9 @@ class LiveTelemetryEngine:
         with self.lock:
             self.messages = []
             self.msg_counter = 0
+            # Os ids das mensagens recomeçam: novo stream_id para os clientes reiniciarem os cursores.
+            self._stream_seq = getattr(self, "_stream_seq", 0) + 1
+            self._stream_started_epoch = time.time()
             self.t0_epoch = None
             self.t0_hardware_us = None
             self.base_tg_us = None
@@ -2162,6 +2380,14 @@ class LiveTelemetryEngine:
                     acq["read_gap_max_ms"] = 0.0
             if hasattr(self, "mini_frame_state"):
                 self.mini_frame_state.clear()
+            if hasattr(self, "mini_hist"):
+                self.mini_hist.clear()
+            if hasattr(self, "mini_recent"):
+                self.mini_recent.clear()
+            if hasattr(self, "mini_last"):
+                self.mini_last.clear()
+            if hasattr(self, "mini_sync_events"):
+                self.mini_sync_events.clear()
             if hasattr(self, "last_twr_dist"):
                 self.last_twr_dist.clear()
             if hasattr(self, "counters"):
@@ -2684,6 +2910,479 @@ class LiveTelemetryEngine:
             "loss_layer": loss_layer,    # "none" | "app_queue" | "pc_bytes" | "disk_queue"
         }
 
+    # ---- Monitorização UWB: agregado leve, SÓ DE LEITURA, sobre o buffer de mensagens ----
+    # Padrões de linhas fixas do firmware (texto recebido; não é estimativa).
+    _RE_BETA = re.compile(r"Offset \(Beta\):\s*(-?\d+)\s*ticks\s*\((-?[\d.]+)\s*ms\)")
+    _RE_SYNC_ROUND = re.compile(r"Ronda de Sincronizacao #(\d+)")
+    _RE_ROLE_EPOCH = re.compile(r"Epoch:\s*(\d+),\s*Ronda:\s*(\d+)")
+    _RE_CLOCK_STATE = re.compile(r"Estado do Relogio:\s*(.+)$")
+    # uwb_tasks.c: "... | REJEITADO: ToF bruto=%+.3fns <motivo> | Deriva: ..."
+    _RE_RX_REJECT = re.compile(r"REJEITADO:\s*ToF bruto=\s*([+\-]?[\d.]+)\s*ns\s+([^|]+?)\s*(?:\||$)")
+
+    # Parâmetros da Monitorização UWB (expostos em `meta` para a página os mostrar).
+    ASCII_TS_MAX_ABS_OFFSET_S = 10.0     # |TG−TL| acima disto é implausível (observado: < 1 s)
+    ASCII_TS_XCHECK_MAX_DT_S = 1.0       # frame 16B usado na verificação cruzada: <= 1 s (host) da linha
+    ASCII_TS_XCHECK_TOL_US = 1_500_000   # tolerância TL/TG ASCII vs 16B extrapolado pelo relógio do host
+    ASCII_TS_MONO_TOL_S = 2.0            # |ΔTL − Δt_host| entre linhas ASCII consecutivas aceites
+    RANGING_OP_WIN_S = 1.0               # janela do estado do ranging (F6/P3)
+    # Critérios DA APLICAÇÃO (não do firmware), configuráveis, expostos em `meta`. Fundamentação
+    # (captura real de 74 s, 6 módulos): a fração válida por janela de 1 s é bimodal (< 5 % ou
+    # >= 90 % na maioria das janelas) e o intervalo entre frames 16B RX tem p99,9 de 64–73 ms, com
+    # lacunas > 0,25 s apenas durante o reinado do próprio módulo como Master.
+    TELEMETRY_FRESH_S = 0.25             # P5: telemetria "recente" = último 16B RX há <= 0,25 s
+    RANGING_MIN_SYNC_FRAMES = 50         # P3: abaixo disto → amostras insuficientes (~14 % de 360/s)
+    RANGING_CONSISTENT_FRAC = 0.90       # P3: fração válida >= 90 % → medições válidas consistentes
+    RANGING_REJECTED_FRAC = 0.05         # P3: fração válida < 5 % → medições rejeitadas
+    RX16_RATE_WIN_S = 2.0                # janela da taxa RX 16B contada no host (F11)
+    MON_MINI_SAMPLES = 75                # amostras 16B devolvidas por pedido (~15 s a 5/s)
+
+    @staticmethod
+    def _offset_state(sync_ok, node_id, master_id):
+        """
+        F2 — estado do offset TG−TL de um frame 16B.
+          tg_eq_tl_no_sync — flag sync_ok=0: o firmware faz TG = TL (logger.c); o 0 NÃO é medido.
+          master_reference — o módulo é o Master (TG = TL por definição; é a referência).
+          measured         — Slave com sync válida: TG−TL é a correção aplicada pelo módulo.
+        """
+        if not sync_ok:
+            return "tg_eq_tl_no_sync"
+        if master_id and node_id == master_id:
+            return "master_reference"
+        return "measured"
+
+    def _rx_outcome(self, text, parsed, is_valid):
+        """F8 — desfecho de uma linha [TDOA:RX] a partir do TEXTO recebido do firmware."""
+        m = self._RE_RX_REJECT.search(text)
+        if m:
+            reason = m.group(2).strip()
+            tof = float(m.group(1))
+            if "antigo" in reason:
+                return "rejected_sync_age", tof, reason
+            if "fora de" in reason:
+                return "rejected_window", tof, reason
+            return "rejected_other", tof, reason
+        if "aguardar calibracao" in text.lower():
+            return "awaiting_calibration", None, None
+        if parsed.get("dist_m") is not None and is_valid:
+            return "valid", None, None
+        return "invalid_backend", None, None
+
+    def _check_ascii_ts(self, s, prev_ok, hist16, eps16=None):
+        """
+        F1 — plausibilidade de um timestamp ASCII [TL|TG] (as linhas ASCII não têm checksum).
+        Não corrige nem descarta: devolve a lista de verificações falhadas.
+          abs_offset_gt_10s   — |TG−TL| > 10 s
+          tl_non_monotonic    — TL recua face à última linha aceite do mesmo módulo
+          tl_jump_vs_host     — |ΔTL − Δt_host| > 2 s face à última linha aceite
+          tl_mismatch_16b / tg_mismatch_16b — difere > 1,5 s do frame 16B (com checksum) mais
+                                próximo, extrapolado pelo relógio do host
+        Devolve (falhas, estado_verificação_cruzada: "ok" | "failed" | "no_16b_reference").
+        """
+        fails = []
+        tl, tg, ep = s["t_local_us"], s["t_global_us"], s["epoch"]
+        if abs(tg - tl) > self.ASCII_TS_MAX_ABS_OFFSET_S * 1e6:
+            fails.append("abs_offset_gt_10s")
+        if prev_ok is not None and ep is not None and prev_ok.get("epoch") is not None:
+            d_tl = (tl - prev_ok["t_local_us"]) / 1e6
+            d_ep = ep - prev_ok["epoch"]
+            if d_tl < -1e-3:
+                fails.append("tl_non_monotonic")
+            elif abs(d_tl - d_ep) > self.ASCII_TS_MONO_TOL_S:
+                fails.append("tl_jump_vs_host")
+        xc = "no_16b_reference"
+        if hist16 and ep is not None:
+            eps = eps16 if eps16 is not None else [h["epoch"] for h in hist16]
+            i = bisect.bisect_left(eps, ep)
+            best = None
+            for j in (i - 1, i):
+                if 0 <= j < len(hist16) and abs(hist16[j]["epoch"] - ep) <= self.ASCII_TS_XCHECK_MAX_DT_S:
+                    if best is None or abs(hist16[j]["epoch"] - ep) < abs(best["epoch"] - ep):
+                        best = hist16[j]
+            if best is not None:
+                dt_us = (ep - best["epoch"]) * 1e6
+                e_tl = self._signed32((int(tl) & 0xFFFFFFFF) - best["tl_us"] - int(round(dt_us)))
+                e_tg = self._signed32((int(tg) & 0xFFFFFFFF) - best["tg_us"] - int(round(dt_us)))
+                xc = "ok"
+                if abs(e_tl) > self.ASCII_TS_XCHECK_TOL_US:
+                    fails.append("tl_mismatch_16b"); xc = "failed"
+                if abs(e_tg) > self.ASCII_TS_XCHECK_TOL_US:
+                    fails.append("tg_mismatch_16b"); xc = "failed"
+        return fails, xc
+
+    def _telemetry_state(self, last, now):
+        """
+        P5 — estado de sincronização com frescura, todas as idades relativas ao MESMO `now`.
+          SYNC_CONFIRMED          — último 16B RX recente (<= TELEMETRY_FRESH_S) com sync_ok=1
+          SYNC_INVALID            — último 16B RX recente com sync_ok=0
+          LAST_SYNCED_NOT_RECENT  — último 16B tinha sync_ok=1 mas não é recente (estado atual desconhecido)
+          LAST_INVALID_NOT_RECENT — último 16B tinha sync_ok=0 e não é recente (estado atual desconhecido)
+          NO_INFO                 — nenhum frame 16B RX recebido
+        """
+        age = lambda t: (now - t) if t is not None else None
+        if not last:
+            return {"state": "NO_INFO", "fresh": False, "fresh_s": self.TELEMETRY_FRESH_S,
+                    "last_16b_age_s": None, "last_sync_ok": None, "last_sync1_age_s": None,
+                    "last_valid_age_s": None, "last_seq": None, "last_dist_valid": None, "last_dist_m": None}
+        a = age(last["epoch"])
+        fresh = a <= self.TELEMETRY_FRESH_S
+        if fresh:
+            state = "SYNC_CONFIRMED" if last["sync_ok"] else "SYNC_INVALID"
+        else:
+            state = "LAST_SYNCED_NOT_RECENT" if last["sync_ok"] else "LAST_INVALID_NOT_RECENT"
+        return {"state": state, "fresh": fresh, "fresh_s": self.TELEMETRY_FRESH_S,
+                "last_16b_age_s": a, "last_sync_ok": last["sync_ok"],
+                "last_sync1_age_s": age(last.get("sync1_epoch")), "last_valid_age_s": age(last.get("valid_epoch")),
+                "last_seq": last.get("seq"), "last_dist_valid": last.get("dist_valid"), "last_dist_m": last.get("dist_m")}
+
+    def _ranging_now(self, recent, now, last=None):
+        """
+        P3 — estado do ranging (Calc, critérios da aplicação) com TODOS os frames 16B RX (não TWR)
+        dos últimos RANGING_OP_WIN_S. Medição válida = flags do próprio frame (Rec).
+        Fração válida = n_valid_sync / n_sync, com denominador = frames com sync_ok=1 na janela.
+          NO_SAMPLES           — nenhum frame RX na janela (estado desconhecido)
+          NOT_RECENT           — há frames na janela mas o último tem > TELEMETRY_FRESH_S (desconhecido)
+          AWAITING_SYNC        — último frame com sync_ok=0
+          INSUFFICIENT_SAMPLES — sync confirmada, mas < RANGING_MIN_SYNC_FRAMES frames com sync na janela
+          VALID_CONSISTENT     — fração válida >= RANGING_CONSISTENT_FRAC
+          DEGRADED             — RANGING_REJECTED_FRAC <= fração < RANGING_CONSISTENT_FRAC
+          REJECTED             — fração válida < RANGING_REJECTED_FRAC (medições efetivamente rejeitadas)
+        """
+        lim = now - self.RANGING_OP_WIN_S
+        fr = [x for x in recent if x[0] >= lim and not x[3]]
+        flags = {"11": 0, "10": 0, "01": 0, "00": 0}
+        for x in fr:
+            flags[("1" if x[1] else "0") + ("1" if x[2] else "0")] += 1
+        n_sync = flags["11"] + flags["10"]
+        frac = (flags["11"] / n_sync) if n_sync else None
+        tel = self._telemetry_state(last, now)
+        out = {"win_s": self.RANGING_OP_WIN_S, "n": len(fr), "n_sync": n_sync,
+               "n_valid": flags["11"] + flags["01"], "n_valid_sync": flags["11"],
+               "valid_frac": frac, "denominator": "frames 16B RX (não TWR) com sync_ok=1 na janela",
+               "flags": flags,
+               "last_epoch": fr[-1][0] if fr else None,
+               "last_age_s": (now - fr[-1][0]) if fr else tel["last_16b_age_s"],
+               "last_sync_ok": fr[-1][1] if fr else None,
+               "last_valid_age_s": tel["last_valid_age_s"], "last_sync1_age_s": tel["last_sync1_age_s"]}
+        if not fr:
+            out["state"] = "NO_SAMPLES"
+        elif now - fr[-1][0] > self.TELEMETRY_FRESH_S:
+            out["state"] = "NOT_RECENT"
+        elif not fr[-1][1]:
+            out["state"] = "AWAITING_SYNC"
+        elif n_sync < self.RANGING_MIN_SYNC_FRAMES:
+            out["state"] = "INSUFFICIENT_SAMPLES"
+        elif frac >= self.RANGING_CONSISTENT_FRAC:
+            out["state"] = "VALID_CONSISTENT"
+        elif frac < self.RANGING_REJECTED_FRAC:
+            out["state"] = "REJECTED"
+        else:
+            out["state"] = "DEGRADED"
+        return out
+
+    def _build_uwb_monitor(self):
+        """
+        Agregado leve para a página de Monitorização UWB (/api/live/uwb_monitor).
+
+        Copia apenas as REFERÊNCIAS sob self.lock e processa FORA do lock, para não
+        atrasar as processing threads. Não altera estado, não estima, não interpola:
+        devolve contagens na janela do buffer, últimos valores e amostras recebidas, cada
+        uma com o `id` da mensagem (ou o epoch, no 16B) para deduplicação no cliente.
+
+        Classes (por node_id = módulo da porta onde a linha/frame chegou):
+          rx_bin7   — RX binário 7B por beacon (OWR_SYNC_BINARY_7B, type tdoa).
+                      O 7B NÃO transporta o emissor (o src do backend é o Master atual, inferido).
+          twr_bin7  — 7B de ronda TWR de sincronização.
+          rx_ascii  — linha [TDOA:RX] throttled: emissor RECEBIDO no texto (parsed.src).
+          tx_notice — linha [TDOA:TX] do próprio módulo (anúncio de emissão, não é medição).
+          twr_ascii — linha [SYNC:TWR] (DS-TWR).
+          sync / raw / swarm_role / other.
+
+        Correções da auditoria (ver docstrings dos auxiliares): F1 plausibilidade dos timestamps
+        ASCII e série de offset a partir do 16B; F2 estado TG=TL; F6 ranging operacional;
+        F7 flags 7B separados; F8 desfecho das linhas RX; F10 referência TWR (`twr_ref_m`);
+        F11 frequências por fonte; F12 validade do PDR do firmware.
+        """
+        with self.lock:
+            msgs = list(self.messages)
+            mr = dict(self.master_rotation)
+            port_of = {nid: st.get("port") for nid, st in self.node_states.items()}
+            hist16_all = {nid: list(dq) for nid, dq in getattr(self, "mini_hist", {}).items()}
+            recent_all = {nid: list(dq) for nid, dq in getattr(self, "mini_recent", {}).items()}
+            last_all = {nid: dict(v) for nid, v in getattr(self, "mini_last", {}).items()}
+            sync_events = list(getattr(self, "mini_sync_events", []))[-100:]
+        # Referência temporal comum (P5): todas as idades devolvidas usam este `now`.
+        now = time.time()
+        t_first = (msgs[0].get("epoch") or now) if msgs else now
+        t_last = (msgs[-1].get("epoch") or now) if msgs else now
+        span = max(1e-3, t_last - t_first)
+
+        node_ids = ["0001", "0002", "0003", "0004", "0005", "0006"]
+        nodes = {nid: {
+            "port": port_of.get(nid), "counts": {},
+            "rx_bin7_valid": 0, "rx_bin7_invalid": 0, "rx_bin7_invalid_status": {},
+            "rx_bin7_invalid_reason": {}, "rx_bin7_flags": {"11": 0, "10": 0, "01": 0, "00": 0},
+            "seq_delta_hist": {"eq1": 0, "gt1": 0, "le0": 0, "none": 0}, "seq_anomaly": 0,
+            "last_rx_bin7": None, "rx_bin7_valid_samples": [],
+            "rx_ascii": [], "tx_last": None, "tx_master_lines": [], "ascii_ts": [],
+            "drift": [], "beta": [],
+            "clock_state": None, "sync_ok_lines": [], "sync_round_last": None,
+        } for nid in node_ids}
+        roles = []
+
+        for m in msgs:
+            nid = m.get("node_id")
+            n = nodes.get(nid)
+            if n is None:
+                continue
+            mtype = m.get("type")
+            method = m.get("ranging_method")
+            text = str(m.get("text") or "")
+            p = m.get("parsed") or {}
+            mid = m.get("id")
+            ep = m.get("epoch")
+
+            if method == "OWR_SYNC_BINARY_7B":
+                cls = "rx_bin7" if mtype == "tdoa" else "twr_bin7"
+            elif method == "OWR_SYNC_TOF":
+                cls = "rx_ascii"
+            elif mtype == "tdoa" and "[TDOA:TX" in text:
+                cls = "tx_notice"
+            elif mtype == "twr":
+                cls = "twr_ascii"
+            elif mtype in ("sync", "raw", "swarm_role"):
+                cls = mtype
+            else:
+                cls = "other"
+            n["counts"][cls] = n["counts"].get(cls, 0) + 1
+
+            if cls == "rx_bin7":
+                valid = bool(m.get("is_valid"))
+                fs, fd = m.get("fw_sync_ok"), m.get("fw_dist_valid")
+                if fs is not None and fd is not None:
+                    n["rx_bin7_flags"][("1" if fs else "0") + ("1" if fd else "0")] += 1
+                if valid:
+                    n["rx_bin7_valid"] += 1
+                    n["rx_bin7_valid_samples"].append({
+                        "id": mid, "epoch": ep, "dist_m": m.get("dist_m"),
+                        "raw_dist_m": m.get("raw_dist_m"), "twr_ref_m": m.get("ref_dist_m")})
+                else:
+                    n["rx_bin7_invalid"] += 1
+                    st = m.get("status") or "?"
+                    n["rx_bin7_invalid_status"][st] = n["rx_bin7_invalid_status"].get(st, 0) + 1
+                    rs = m.get("invalid_reason") or "?"
+                    n["rx_bin7_invalid_reason"][rs] = n["rx_bin7_invalid_reason"].get(rs, 0) + 1
+                sd = m.get("seq_delta")
+                if sd is None:
+                    n["seq_delta_hist"]["none"] += 1
+                elif sd == 1:
+                    n["seq_delta_hist"]["eq1"] += 1
+                elif sd > 1:
+                    n["seq_delta_hist"]["gt1"] += 1
+                else:
+                    n["seq_delta_hist"]["le0"] += 1
+                if m.get("seq_anomaly"):
+                    n["seq_anomaly"] += 1
+                n["last_rx_bin7"] = {
+                    "id": mid, "epoch": ep, "seq": m.get("seq"), "seq_raw": m.get("seq_raw"),
+                    "valid": valid, "status": m.get("status"), "invalid_reason": m.get("invalid_reason"),
+                    "fw_sync_ok": fs, "fw_dist_valid": fd,
+                    "dist_m": m.get("dist_m") if valid else None,
+                    "raw_dist_m": m.get("raw_dist_m") if valid else None,
+                    "twr_ref_m": m.get("ref_dist_m")}
+            elif cls == "rx_ascii":
+                outcome, tof_raw, reason_txt = self._rx_outcome(text, p, bool(m.get("is_valid")))
+                leader = "Origem: LIDER" in text
+                valid = outcome == "valid"
+                n["rx_ascii"].append({
+                    "id": mid, "epoch": ep, "src": p.get("src"), "seq": p.get("seq"),
+                    "dist_m": p.get("dist_m") if valid else None,
+                    "raw_dist_m": p.get("raw_dist_m") if valid else None,
+                    "twr_ref_m": p.get("ref_dist_m"),
+                    "valid": valid, "outcome": outcome, "reject_reason_fw": reason_txt,
+                    "tof_ns": p.get("tof_ns"), "tof_raw_ns": tof_raw,
+                    "drift_ppm": p.get("clock_drift_ppm"),
+                    "rf_freq_hw": p.get("rf_freq_hw"), "pdr_pct": p.get("pdr_pct"),
+                    "sync_state": p.get("sync_state"), "leader": leader})
+                if p.get("clock_drift_ppm") is not None:
+                    n["drift"].append({"id": mid, "epoch": ep, "ppm": p.get("clock_drift_ppm"),
+                                       "kind": "rx_ascii", "ref": p.get("src") if leader else None})
+            elif cls == "tx_notice":
+                is_master_line = "emitido por Master" in text
+                n["tx_last"] = {"id": mid, "epoch": ep, "seq": p.get("seq"), "emitter": p.get("src"),
+                                "is_master_line": is_master_line,
+                                "rf_tx_hz": p.get("rf_freq_hw"), "slot": p.get("slot_idx")}
+                if is_master_line:
+                    n["tx_master_lines"].append({"id": mid, "epoch": ep, "seq": p.get("seq"),
+                                                 "emitter": p.get("src"), "rf_tx_hz": p.get("rf_freq_hw"),
+                                                 "t_local_us": p.get("t_local_us")})
+            elif cls == "twr_ascii":
+                if "BEM-SUCEDIDA" in text:
+                    n["sync_ok_lines"].append({"id": mid, "epoch": ep, "master": p.get("dst"),
+                                               "dist_m": p.get("dist_m")})
+                    if p.get("clock_drift_ppm") is not None:
+                        n["drift"].append({"id": mid, "epoch": ep, "ppm": p.get("clock_drift_ppm"),
+                                           "kind": "twr_sync", "ref": p.get("dst")})
+            elif cls == "sync":
+                if p.get("clock_drift_ppm") is not None:
+                    n["drift"].append({"id": mid, "epoch": ep, "ppm": p.get("clock_drift_ppm"),
+                                       "kind": "alpha", "ref": None})
+                mround = self._RE_SYNC_ROUND.search(text)
+                if mround:
+                    n["sync_round_last"] = {"id": mid, "epoch": ep, "round": int(mround.group(1))}
+            elif cls == "raw":
+                mb = self._RE_BETA.search(text)
+                if mb:
+                    n["beta"].append({"id": mid, "epoch": ep, "ticks": int(mb.group(1)), "ms": float(mb.group(2))})
+                mc = self._RE_CLOCK_STATE.search(text)
+                if mc:
+                    n["clock_state"] = {"id": mid, "epoch": ep, "text": mc.group(1).strip()}
+            elif cls == "swarm_role":
+                me = self._RE_ROLE_EPOCH.search(text)
+                roles.append({"id": mid, "epoch": ep, "node_id": nid, "port": m.get("port"),
+                              "assumed": "assumiu" in text, "ceded": "cedeu" in text,
+                              "current_master": p.get("current_master"), "next_master": p.get("next_master"),
+                              "swarm_epoch": int(me.group(1)) if me else None,
+                              "round": int(me.group(2)) if me else None, "text": text[:220]})
+
+            # Timestamps RECEBIDOS: só linhas ASCII com cabeçalho [TL|TG]. O 7B não transporta
+            # timestamps (o backend anexa o último conhecido), por isso fica excluído.
+            if text.startswith("[TL:") and cls in ("tx_notice", "rx_ascii", "twr_ascii", "swarm_role"):
+                tl = p.get("t_local_us") if p.get("t_local_us") is not None else m.get("t_local_us")
+                tg = p.get("t_global_us") if p.get("t_global_us") is not None else m.get("t_global_us")
+                if tl is not None and tg is not None:
+                    n["ascii_ts"].append({"id": mid, "epoch": ep, "t_local_us": tl, "t_global_us": tg,
+                                          "kind": cls, "text": text[:60]})
+
+        rot_epochs = sorted(r["epoch"] for r in roles if r["assumed"] and r["epoch"] is not None)
+
+        def rotation_between(t0, t1):
+            if t0 is None or t1 is None:
+                return False
+            i = bisect.bisect_right(rot_epochs, t0)
+            return i < len(rot_epochs) and rot_epochs[i] <= t1
+
+        for nid, n in nodes.items():
+            hist16 = hist16_all.get(nid, [])
+            recent = recent_all.get(nid, [])
+
+            # F1 — plausibilidade dos timestamps ASCII (nenhuma amostra é removida)
+            prev_ok = None
+            n_rej = 0
+            eps16 = [h["epoch"] for h in hist16]
+            for s in n["ascii_ts"]:
+                fails, xc = self._check_ascii_ts(s, prev_ok, hist16, eps16)
+                s["checks_failed"] = fails
+                s["xcheck_16b"] = xc
+                s["plausible"] = not fails
+                if fails:
+                    n_rej += 1
+                else:
+                    prev_ok = s
+            n["ascii_ts_implausible"] = n_rej
+
+            # F12 — validade do PDR do firmware: o fw calcula rx_count / (seq_atual − seq_da_impressão
+            # anterior); é inválido se o emissor mudou, se houve rotação, ou se a seq não avançou
+            # (o fw mantém então o valor anterior).
+            prev = None
+            for r in n["rx_ascii"]:
+                reasons = []
+                if prev is None:
+                    reasons.append("no_previous_line_in_window")
+                else:
+                    if rotation_between(prev["epoch"], r["epoch"]):
+                        reasons.append("rotation_between_prints")
+                    if prev.get("src") != r.get("src"):
+                        reasons.append("emitter_changed")
+                    if r.get("seq") is not None and prev.get("seq") is not None and r["seq"] <= prev["seq"]:
+                        reasons.append("seq_not_advanced_value_stale")
+                r["pdr_check"] = {"valid": None if reasons == ["no_previous_line_in_window"] else not reasons,
+                                  "reasons": reasons}
+                prev = r
+
+            # F2/F5 — série de offset a partir do 16B (checksum), com estado e Master do reinado
+            samples = []
+            for h in hist16[-self.MON_MINI_SAMPLES:]:
+                stt = self._offset_state(h["sync_ok"], nid, h.get("master_bk"))
+                samples.append({
+                    "epoch": h["epoch"], "seq": h["seq"], "is_twr": h["is_twr"],
+                    "offset_raw_ms": h["offset_ms"],
+                    "offset_ms": h["offset_ms"] if stt == "measured" else None,
+                    "offset_state": stt, "sync_ok": h["sync_ok"], "dist_valid": h["dist_valid"],
+                    "reign_master": h.get("master_bk")})
+            n["mini16"] = samples
+
+            # F6 — ranging operacional (janela curta, todos os frames)
+            n["ranging_now"] = self._ranging_now(recent, now, last_all.get(nid))
+            n["telemetry"] = self._telemetry_state(last_all.get(nid), now)
+
+            # F11 — frequências por fonte
+            lim2 = now - self.RX16_RATE_WIN_S
+            n_rx16 = sum(1 for x in recent if x[0] >= lim2 and not x[3])
+            have_full_win = bool(recent) and recent[0][0] <= lim2
+            seq_rate = None
+            run = []
+            for t in n["tx_master_lines"]:
+                if run and (t["emitter"] != run[-1]["emitter"] or rotation_between(run[-1]["epoch"], t["epoch"])
+                            or t.get("t_local_us") is None or run[-1].get("t_local_us") is None
+                            or t["t_local_us"] <= run[-1]["t_local_us"]
+                            or abs((t["t_local_us"] - run[-1]["t_local_us"]) / 1e6 - (t["epoch"] - run[-1]["epoch"])) > self.ASCII_TS_MONO_TOL_S):
+                    run = []
+                run.append(t)
+            if len(run) >= 2 and run[-1]["seq"] is not None and run[0]["seq"] is not None:
+                d_tl = (run[-1]["t_local_us"] - run[0]["t_local_us"]) / 1e6
+                if d_tl > 0:
+                    seq_rate = {"hz": (run[-1]["seq"] - run[0]["seq"]) / d_tl, "n_lines": len(run),
+                                "span_s": d_tl, "emitter": run[-1]["emitter"], "epoch": run[-1]["epoch"]}
+            last_tx = n["tx_master_lines"][-1] if n["tx_master_lines"] else None
+            last_rxf = next((r for r in reversed(n["rx_ascii"]) if r.get("rf_freq_hw") is not None), None)
+            n["rates"] = {
+                "tx_master_fw": ({"hz": last_tx["rf_tx_hz"], "epoch": last_tx["epoch"], "emitter": last_tx["emitter"]}
+                                 if last_tx and last_tx.get("rf_tx_hz") is not None else None),
+                "master_seq_advance": seq_rate,
+                "rx_fw": ({"hz": last_rxf["rf_freq_hw"], "epoch": last_rxf["epoch"], "src": last_rxf["src"],
+                           "pdr_pct": last_rxf.get("pdr_pct"), "pdr_check": last_rxf.get("pdr_check")}
+                          if last_rxf else None),
+                "rx16_host": {"hz": (n_rx16 / self.RX16_RATE_WIN_S) if have_full_win else None,
+                              "n": n_rx16, "win_s": self.RX16_RATE_WIN_S, "full_window": have_full_win},
+                "rx7_host_window": {"hz": n["counts"].get("rx_bin7", 0) / span, "win_s": round(span, 3)},
+            }
+            del n["tx_master_lines"]
+
+        for n in nodes.values():   # só as amostras mais recentes; o cliente acumula por id
+            n["rx_bin7_valid_samples"] = n["rx_bin7_valid_samples"][-60:]
+            n["rx_ascii"] = n["rx_ascii"][-40:]
+            n["ascii_ts"] = n["ascii_ts"][-40:]
+            n["drift"] = n["drift"][-40:]
+            n["beta"] = n["beta"][-20:]
+            n["sync_ok_lines"] = n["sync_ok_lines"][-20:]
+
+        return {
+            "server_epoch": now,
+            "stream_id": "%s-%d" % (getattr(self, "_stream_boot", "?"), getattr(self, "_stream_seq", 0)),
+            "stream_started_epoch": getattr(self, "_stream_started_epoch", None),
+            "window": {"t_first": t_first, "t_last": t_last, "span_s": round(span, 3), "n_messages": len(msgs)},
+            "master_rotation": mr,
+            "nodes": nodes,
+            "swarm_role": roles[-50:],
+            "sync_events": sync_events,
+            "meta": {
+                "ranging_op_win_s": self.RANGING_OP_WIN_S,
+                "telemetry_fresh_s": self.TELEMETRY_FRESH_S,
+                "ranging_min_sync_frames": self.RANGING_MIN_SYNC_FRAMES,
+                "ranging_consistent_frac": self.RANGING_CONSISTENT_FRAC,
+                "ranging_rejected_frac": self.RANGING_REJECTED_FRAC,
+                "criteria_origin": "application (configurable); not firmware properties",
+                "rx16_rate_win_s": self.RX16_RATE_WIN_S,
+                "mini_hist_min_dt_s": self.MINI_HIST_MIN_DT_S,
+                "ascii_ts_max_abs_offset_s": self.ASCII_TS_MAX_ABS_OFFSET_S,
+                "ascii_ts_xcheck_max_dt_s": self.ASCII_TS_XCHECK_MAX_DT_S,
+                "ascii_ts_xcheck_tol_us": self.ASCII_TS_XCHECK_TOL_US,
+                "ascii_ts_mono_tol_s": self.ASCII_TS_MONO_TOL_S,
+                "tdoa_window_m": [0.05, 30.0],
+                "beta_domain": "DW3000 40-bit counter (wrap ~17.2 s); not comparable with TG-TL",
+            },
+        }
+
     def _process_mini_frame(self, port, frame):
         """
         Processa um frame MÍNIMO 0xA6 (BinaryMiniFrame) — aditivo ao 7B.
@@ -2712,6 +3411,101 @@ class LiveTelemetryEngine:
                 "ts": time.time(),
                 "count": st.get("count", 0) + 1,
             })
+            self._record_mini_hist(node_id, frame, st["ts"])
+
+    MINI_HIST_MIN_DT_S = 0.2     # subamostragem do histórico 16B (1 frame real a cada >= 200 ms)
+    MINI_HIST_MAXLEN = 900       # ~180 s a 5 amostras/s
+    MINI_RECENT_MAXLEN = 1200    # >= 3 s a ~360 frames/s
+
+    @staticmethod
+    def _signed32(d):
+        """Diferença com sinal de dois contadores uint32 (robusta ao wrap de 71,6 min em µs)."""
+        return ((int(d) + 0x80000000) & 0xFFFFFFFF) - 0x80000000
+
+    def _track_mini_last(self, node_id, frame, epoch, sync_ok, dist_valid):
+        """
+        Chamado sob self.lock para CADA frame 16B RX (não TWR).
+        P5: guarda o último estado e os epochs da última confirmação sync_ok=1 / distância válida.
+        P6: regista, entre dois frames consecutivos do mesmo módulo, (a) mudança do flag sync e/ou
+        (b) lacuna > TELEMETRY_FRESH_S. O instante da transição NÃO é conhecido: guarda-se só a
+        última observação anterior e a primeira posterior. Uma lacuna (ex.: reinado como Master,
+        em que o módulo não recebe beacons) é registada como lacuna, não como perda de sync.
+        """
+        last = self.mini_last.get(node_id)
+        if last is None:
+            last = self.mini_last[node_id] = {"sync1_epoch": None, "valid_epoch": None}
+        else:
+            gap = epoch - last["epoch"]
+            changed = last["sync_ok"] != sync_ok
+            if changed or gap > self.TELEMETRY_FRESH_S:
+                if gap > self.TELEMETRY_FRESH_S:
+                    kind = "telemetry_gap"
+                else:
+                    kind = "sync_lost" if last["sync_ok"] else "sync_recovered"
+                self._mini_evt_seq += 1
+                self.mini_sync_events.append({
+                    "id": self._mini_evt_seq, "node_id": node_id, "kind": kind,
+                    "t_before": last["epoch"], "t_after": epoch, "interval_s": gap,
+                    "sync_before": last["sync_ok"], "sync_after": sync_ok,
+                    "seq_before": last.get("seq"), "seq_after": frame.seq16})
+        last.update(epoch=epoch, sync_ok=sync_ok, dist_valid=dist_valid, seq=frame.seq16,
+                    dist_m=frame.dist_m if dist_valid else None)
+        if sync_ok:
+            last["sync1_epoch"] = epoch
+        if dist_valid:
+            last["valid_epoch"] = epoch
+
+    def _record_mini_hist(self, node_id, frame, epoch):
+        """
+        Chamado sob self.lock. Guarda frames 16B (com checksum) por módulo para a Monitorização UWB.
+        Não altera o estado usado pelo resto do pipeline. Offset = signed32(TG_lo − TL_lo) µs → ms.
+        Sem sync válida o firmware faz TG = TL (logger.c), logo o offset 0 desses frames NÃO é um
+        offset medido: o estado fica explícito em `offset_state` (F2).
+        """
+        sync_ok = bool(frame.sync_ok)
+        dist_valid = bool(frame.is_valid_dist)
+        rec = self.mini_recent.get(node_id)
+        if rec is None:
+            rec = self.mini_recent[node_id] = deque(maxlen=self.MINI_RECENT_MAXLEN)
+        rec.append((epoch, sync_ok, dist_valid, bool(frame.is_twr)))
+        if not frame.is_twr:
+            self._track_mini_last(node_id, frame, epoch, sync_ok, dist_valid)
+        hist = self.mini_hist.get(node_id)
+        if hist is None:
+            hist = self.mini_hist[node_id] = deque(maxlen=self.MINI_HIST_MAXLEN)
+        if hist and (epoch - hist[-1]["epoch"]) < self.MINI_HIST_MIN_DT_S:
+            return
+        off_us = self._signed32(int(frame.tg_us) - int(frame.tl_us))
+        hist.append({
+            "epoch": epoch, "seq": frame.seq16, "is_twr": bool(frame.is_twr),
+            "tl_us": int(frame.tl_us), "tg_us": int(frame.tg_us),
+            "offset_ms": off_us / 1000.0,
+            "sync_ok": sync_ok, "dist_valid": dist_valid,
+            "dist_m": frame.dist_m if dist_valid else None,
+            # Master segundo o backend no instante do frame (inferido de [SWARM:ROLE]).
+            "master_bk": self.master_rotation.get("current_master_id"),
+        })
+
+    @staticmethod
+    def _classify_7b_status(fw_sync_ok, fw_dist_valid, accepted):
+        """
+        F7 — Classificação de um frame 7B a partir dos flags RECEBIDOS (bit1 sync_ok, bit0 valid_dist).
+        Alteração documentada: antes, tudo o que não fosse OK era "AWAITING_SYNC", fundindo
+        "sem sincronização" com "sincronizado mas distância rejeitada pelo firmware".
+          OK            — aceite (flags 1/1 e dentro do gate [0.05, 30) m do backend)
+          SYNC_INVALID  — flag sync_ok = 0 (o firmware não tem modelo de relógio válido/fresco)
+          DIST_REJECTED — flag sync_ok = 1 e valid_dist = 0 (o firmware rejeitou: fora de
+                          [0.05, 30) m ou sync demasiado antiga — o 7B não diz qual), ou
+                          flags 1/1 mas rejeitado pelo gate do backend (invalid_reason distingue).
+        Devolve (status, invalid_reason).
+        """
+        if accepted:
+            return "OK", None
+        if not fw_sync_ok:
+            return "SYNC_INVALID", "fw_sync_flag_0"
+        if not fw_dist_valid:
+            return "DIST_REJECTED", "fw_dist_flag_0"
+        return "DIST_REJECTED", "backend_window_gate"
 
     def _process_binary_tdoa_frame(self, port, frame):
         # Registar que a porta possui fluxo binário 7B ativo (550 Hz)
@@ -2731,6 +3525,9 @@ class LiveTelemetryEngine:
         dist_m = frame_obj.dist_m
         is_valid_dist = frame_obj.is_valid_dist
         sync_ok = frame_obj.sync_ok
+        # Flags RECEBIDOS do firmware, preservados antes do gate do backend (F7).
+        fw_sync_ok = bool(frame_obj.sync_ok)
+        fw_dist_valid = bool(frame_obj.is_valid_dist)
 
         # Gating estrito de sanidade fisica: no banco estatico, distancias fora de [0.05, 30.0] m
         # ou medicoes sem sincronismo convergido sao rejeitadas para evitar picos na transicao de lideranca
@@ -2812,6 +3609,8 @@ class LiveTelemetryEngine:
                 self.last_twr_dist = {}
 
             is_twr = getattr(frame_obj, "is_twr", False)
+            status_7b, invalid_reason_7b = self._classify_7b_status(
+                fw_sync_ok, fw_dist_valid, bool(is_valid_dist and sync_ok))
             if is_twr:
                 if dist_m is not None and is_valid_dist and 0.05 <= dist_m <= 50.0:
                     self.last_twr_dist[dst] = dist_m
@@ -2838,7 +3637,7 @@ class LiveTelemetryEngine:
                     port=port,
                     last_dist_m=dist_m,
                     ref_dist_m=ref_dist_m,
-                    status="OK" if is_valid_dist else "AWAITING_SYNC",
+                    status=status_7b,
                     mode="Sync TWR",
                     seq=full_seq
                 )
@@ -2870,7 +3669,7 @@ class LiveTelemetryEngine:
                     port=port,
                     last_dist_m=dist_m,
                     ref_dist_m=ref_dist_m,
-                    status="OK" if is_valid_dist else "AWAITING_SYNC",
+                    status=status_7b,
                     mode="TDoA",
                     seq=full_seq
                 )
@@ -2899,8 +3698,12 @@ class LiveTelemetryEngine:
                 "raw_dist_m": dist_m,
                 "dist_comp_m": dist_comp_m,
                 "ref_dist_m": ref_dist_m,
-                "status": "OK" if (is_valid_dist and sync_ok) else "AWAITING_SYNC",
+                "status": status_7b,
                 "is_valid": bool(is_valid_dist and sync_ok),
+                # F7: flags recebidos do firmware e motivo da invalidação (classificação do backend)
+                "fw_sync_ok": fw_sync_ok,
+                "fw_dist_valid": fw_dist_valid,
+                "invalid_reason": invalid_reason_7b,
                 "provenance": "hardware_uart_binary_7b",
                 "elapsed_s": round(elapsed_s, 4),
                 "port": port,
@@ -3238,7 +4041,7 @@ class LiveTelemetryEngine:
             }
             ident = MODULE_IDENTITY_CACHE.get(port, {})
             src = ident.get("node_id", "0001").upper().zfill(4)
-            self._update_node_state(src, role="Master", port=port, last_seen=now_epoch, sync_period_s=k_s, sync_period_ms=k_ms)
+            self._update_node_state(src, role="Master", leader_evidence="SYNC_ROUND_LINE", port=port, last_seen=now_epoch, sync_period_s=k_s, sync_period_ms=k_ms)
             return parsed
 
         # Detetar mensagens de configuração de sincronismo:
@@ -3316,6 +4119,8 @@ class LiveTelemetryEngine:
                 self.master_rotation["current_master_id"] = curr_id
                 self.master_rotation["next_master_id"] = next_id
                 self.master_rotation["master_confirmed"] = True
+                self.master_rotation["master_identification"] = "confirmed"
+                self.master_rotation["master_source"] = "SWARM_ROLE"
                 self.master_rotation["last_change_epoch"] = int(time.time() * 1000)
                 self.master_rotation["last_change_reason"] = "Transição Dinâmica de Liderança (Hardware)"
                 self.master_rotation["active_master_source"] = "TELEMETRIA_UART"
@@ -3336,6 +4141,8 @@ class LiveTelemetryEngine:
                 self.master_rotation["current_master_id"] = curr_id
                 self.master_rotation["next_master_id"] = None
                 self.master_rotation["master_confirmed"] = True
+                self.master_rotation["master_identification"] = "confirmed"
+                self.master_rotation["master_source"] = "SWARM_ROLE"
                 self.master_rotation["last_change_epoch"] = int(time.time() * 1000)
                 self.master_rotation["last_change_reason"] = "Transição Dinâmica de Liderança (Hardware)"
                 for nid, ns in self.node_states.items():
@@ -3359,6 +4166,8 @@ class LiveTelemetryEngine:
                 self.master_rotation["current_master_id"] = curr_id
                 self.master_rotation["next_master_id"] = None
                 self.master_rotation["master_confirmed"] = True
+                self.master_rotation["master_identification"] = "confirmed"
+                self.master_rotation["master_source"] = "SWARM_ROLE"
                 self.master_rotation["last_change_epoch"] = int(time.time() * 1000)
                 self.master_rotation["last_change_reason"] = "Transição Dinâmica de Liderança (Watchdog Eleição)"
                 self.master_rotation["active_master_source"] = "TELEMETRIA_UART"
@@ -3395,7 +4204,8 @@ class LiveTelemetryEngine:
                 "is_identified": True
             }
             save_module_identity_cache()
-            self._update_node_state(nid, role=role, port=port, last_seen=now_epoch)
+            self._update_node_state(nid, role=role, port=port, last_seen=now_epoch,
+                                   leader_evidence="SWARMLOC_ID_LINE" if role == "Master" else None)
             return parsed
 
         # 2. TDoA Beacon RX (Receção passiva de Beacon 1-via nos Slaves)
@@ -3507,7 +4317,17 @@ class LiveTelemetryEngine:
                                        last_tdoa=tof if (not out_of_bounds and not drift_invalid) else None,
                                        clock_drift_ppm=valid_drift if (not out_of_bounds and not awaiting_sync) else None, mode="TDoA",
                                        t_global_us=t_glob, t_local_us=t_loc)
-            self._update_node_state(src, role="Master", last_seen=now_epoch, t_global_us=t_glob, t_local_us=t_loc)
+            # C-R1a: o emissor do beacon só é tratado como Master quando a linha o diz
+            # ("Origem: LIDER" ou o formato antigo "de Master 0x…"). "Origem: SLAVE" e as linhas
+            # sem origem ("a aguardar calibracao") podem vir de um Slave — não afirmar o papel Master.
+            if re.search(r"Origem:\s*LIDER", line, re.I):
+                self._update_node_state(src, role="Master", leader_evidence="RX_LIDER_LINE",
+                                       last_seen=now_epoch, t_global_us=t_glob, t_local_us=t_loc)
+            elif re.search(r"de\s+Master\s+0x", line, re.I):
+                self._update_node_state(src, role="Master", leader_evidence="RX_MASTER_LINE",
+                                       last_seen=now_epoch, t_global_us=t_glob, t_local_us=t_loc)
+            else:
+                self._update_node_state(src, last_seen=now_epoch, t_global_us=t_glob, t_local_us=t_loc)
             return parsed
 
         # 3. TDoA Beacon TX (Transmissão de Beacon de 1-via no Master)
@@ -3537,8 +4357,15 @@ class LiveTelemetryEngine:
             }
             parsed["t_local_us"] = t_loc_us
             parsed["t_global_us"] = t_glob_us
-            self._update_node_state(src, role="Master", port=port, last_seen=now_epoch, mode="TDoA",
-                                   t_global_us=t_glob_us, t_local_us=t_loc_us)
+            # C-R1a: só a linha "emitido por Master" é evidência de liderança (candidato, não
+            # confirmado). Um beacon "emitido por Node" é de um Slave e não afirma o papel Master.
+            if re.search(r"emitido\s+por\s+Master", line, re.I):
+                self._update_node_state(src, role="Master", leader_evidence="TX_MASTER_LINE",
+                                       port=port, last_seen=now_epoch, mode="TDoA",
+                                       t_global_us=t_glob_us, t_local_us=t_loc_us)
+            else:
+                self._update_node_state(src, port=port, last_seen=now_epoch, mode="TDoA",
+                                       t_global_us=t_glob_us, t_local_us=t_loc_us)
             return parsed
 
         # 4b. Sincronização DS-TWR reportada pelo Slave (quando k > 0)
@@ -3585,7 +4412,7 @@ class LiveTelemetryEngine:
             self._update_node_state(s_id, port=port, role="Slave", last_seen=now_epoch, last_dist_m=dist,
                                    ref_dist_m=dist, clock_drift_ppm=drift, real_error_m=0.0, real_error_rate_mps=0.0, sync_elapsed_ms=0,
                                    t_global_us=t_glob_us, t_local_us=t_loc_us, mode="Sync TWR")
-            self._update_node_state(mstr_id, role="Master", last_seen=now_epoch)
+            self._update_node_state(mstr_id, role="Master", leader_evidence="SYNC_TWR_SLAVE_LINE", last_seen=now_epoch)
             return parsed
 
         if "Distancia Medida:" in line and not self._is_master_port(port):
@@ -3651,7 +4478,7 @@ class LiveTelemetryEngine:
             self._update_node_state(dst, role="Slave", last_seen=now_epoch, last_dist_m=dist,
                                    ref_dist_m=dist, real_error_m=0.0, real_error_rate_mps=0.0, sync_elapsed_ms=0,
                                    t_global_us=parsed.get("t_global_us"), t_local_us=parsed.get("t_local_us"), mode="Sync TWR")
-            self._update_node_state(src, role="Master", port=port, last_seen=now_epoch)
+            self._update_node_state(src, role="Master", leader_evidence="SYNC_TWR_MASTER_LINE", port=port, last_seen=now_epoch)
             return parsed
 
         # 5. Formato tabular padrão do logger SwarmLoc:
@@ -3721,12 +4548,12 @@ class LiveTelemetryEngine:
                     self.sync_period_s = 0.0
                     self.sync_period_ms = 0
                     # Master é o Hub Coordenador de referência: não atribuir distância própria a si mesmo
-                    self._update_node_state(src, port=port, role="Master", last_seen=now_epoch, dst=dst, mode="TWR")
+                    self._update_node_state(src, port=port, role="Master", leader_evidence="TWR_LEGACY_LINE", last_seen=now_epoch, dst=dst, mode="TWR")
                     self._update_node_state(dst, role="Slave", last_seen=now_epoch, last_dist_m=valid_dist, clock_drift_ppm=valid_drift, mode="TWR")
                 else:
                     # Medição direta computada pelo Slave no canal bidirecional DS-TWR
                     self._update_node_state(src, port=port, role="Slave", last_seen=now_epoch, last_dist_m=valid_dist, clock_drift_ppm=valid_drift, mode="TWR")
-                    self._update_node_state(dst, role="Master", last_seen=now_epoch)
+                    self._update_node_state(dst, role="Master", leader_evidence="TWR_LEGACY_LINE", last_seen=now_epoch)
             return parsed
 
         # 6. Ranging TWR: [TWR:0x0001->0x0002] DIST: 1.234m
@@ -3750,13 +4577,13 @@ class LiveTelemetryEngine:
                 "mode": "TWR"
             }
             if src == "0001":
-                self._update_node_state(src, port=port, role="Master", last_seen=now_epoch, dst=dst, clock_drift_ppm=drift, mode="TWR")
+                self._update_node_state(src, port=port, role="Master", leader_evidence="TWR_LEGACY_LINE", last_seen=now_epoch, dst=dst, clock_drift_ppm=drift, mode="TWR")
                 if dst:
                     self._update_node_state(dst, role="Slave", last_seen=now_epoch, last_dist_m=dist, clock_drift_ppm=drift, mode="TWR")
             else:
                 self._update_node_state(src, port=port, role="Slave", last_seen=now_epoch, last_dist_m=dist, dst=dst, clock_drift_ppm=drift, mode="TWR")
                 if dst:
-                    self._update_node_state(dst, role="Master", last_seen=now_epoch)
+                    self._update_node_state(dst, role="Master", leader_evidence="TWR_LEGACY_LINE", last_seen=now_epoch)
             return parsed
 
         # 7. Fallback TWR: DIST: X.XXXm
@@ -3767,7 +4594,7 @@ class LiveTelemetryEngine:
             nid = ident.get("node_id", port).upper().zfill(4) if len(ident.get("node_id", "")) <= 4 else ident.get("node_id", port)
             parsed = {"type": "twr", "node_id": nid, "dist_m": dist, "mode": "TWR"}
             if nid == "0001":
-                self._update_node_state(nid, port=port, role="Master", last_seen=now_epoch, mode="TWR")
+                self._update_node_state(nid, port=port, role="Master", leader_evidence="TWR_LEGACY_LINE", last_seen=now_epoch, mode="TWR")
             else:
                 self._update_node_state(nid, port=port, role="Slave", last_seen=now_epoch, last_dist_m=dist, mode="TWR")
             return parsed
@@ -3790,7 +4617,7 @@ class LiveTelemetryEngine:
 
         return parsed
 
-    def _update_node_state(self, node_id, **kwargs):
+    def _update_node_state(self, node_id, leader_evidence=None, **kwargs):
         if not node_id:
             return
         node_id = str(node_id).upper().replace("0X", "").zfill(4) if len(str(node_id)) <= 4 else str(node_id)
@@ -3850,11 +4677,17 @@ class LiveTelemetryEngine:
         if kwargs.get('role') == 'Master':
             st['role'] = 'Master'
             curr_m = self.master_rotation.get('current_master_id')
-            if curr_m is None:
+            if curr_m is None and leader_evidence:
+                # C-R1a: sem anúncio [SWARM:ROLE] a liderança é apenas um CANDIDATO (inferido),
+                # nunca confirmada. Só os ramos [SWARM:ROLE] fazem master_confirmed = True.
+                # Sem evidência explícita (ex.: papel guardado em cache de uma sessão anterior,
+                # associado à porta no connect) não se cria candidato.
                 self.master_rotation['current_master_id'] = node_id
-                self.master_rotation['master_confirmed'] = True
+                self.master_rotation['master_confirmed'] = False
+                self.master_rotation['master_identification'] = 'candidate'
+                self.master_rotation['master_source'] = leader_evidence
                 self.master_rotation['last_change_epoch'] = int(now * 1000)
-                self.master_rotation['last_change_reason'] = 'Identificação UART de Hardware'
+                self.master_rotation['last_change_reason'] = 'Candidato inferido de telemetria (a aguardar [SWARM:ROLE])'
         elif kwargs.get('role') == 'Slave':
             st['role'] = 'Slave'
         mode = kwargs.get("mode") or st.get("mode", "")
@@ -4388,6 +5221,25 @@ def load_live_recording(filename):
     }
 
 
+def get_documentation_roots():
+    """Retorna lista de raizes candidatas para documentacao e grafos AST."""
+    current_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    candidates = [
+        current_root,
+        os.path.normpath(r"C:\Users\wkswindows\Desktop\LASET\Paulo\SwarmLoc"),
+        os.path.normpath(r"C:\Users\wkswindows\.traycer\worktrees\paulojscruz__swarmloc\traycer-jolly-dolphin-e33ff386edae"),
+        os.path.normpath(os.path.join(current_root, "..", "SwarmLoc"))
+    ]
+    seen = set()
+    roots = []
+    for c in candidates:
+        norm = os.path.normpath(c)
+        if norm not in seen and os.path.exists(norm):
+            seen.add(norm)
+            roots.append(norm)
+    return roots
+
+
 class SwarmLocHttpHandler(http.server.BaseHTTPRequestHandler):
     """Handler HTTP para servir a aplicação Web científica e API REST enriquecida."""
 
@@ -4650,6 +5502,11 @@ class SwarmLocHttpHandler(http.server.BaseHTTPRequestHandler):
                 since_id = 0
             status_data = GLOBAL_TELEMETRY_ENGINE.get_status(since_id=since_id)
             self.send_json_response(status_data)
+            return
+
+        # 6.51. API REST: Monitorização UWB — agregado leve, só de leitura (página Live)
+        if path == "/api/live/uwb_monitor":
+            self.send_json_response(GLOBAL_TELEMETRY_ENGINE._build_uwb_monitor())
             return
 
         # 6.55. API REST: Captura Silenciosa da UART — estado, listagem e download

@@ -248,6 +248,18 @@ def download_binary_from_port(port: str, baud: int = DEFAULT_BAUD, timeout_sec: 
                     print(f"[SERIAL] Cabeçalho SWLB detetado em {port}: Nó {node_id:04X} ({role_str}), {count} registos ({expected_total_bytes} bytes esperados)...")
 
         if header_found and expected_total_bytes > 0:
+            endb_magic = struct.pack("<I", SWARMLOC_BIN_END)
+            endb_pos = raw_bytes.find(endb_magic, HEADER_SIZE)
+            if endb_pos != -1:
+                # Cortar imediatamente após o marcador ENDB real para nunca misturar logs ASCII subsequentes
+                raw_bytes = raw_bytes[:endb_pos + 4]
+                is_valid, details = verify_binary_dump(raw_bytes)
+                meta.update(details)
+                if is_valid:
+                    print(f"[SERIAL] Transferência binária concluída com sucesso ({len(raw_bytes)} bytes recebidos de {port}). Checksum FNV-1a (0x{chk:08X}) e marcador ENDB validados!")
+                else:
+                    print(f"[AVISO] Marcador ENDB detetado precocemente em {port} ({len(raw_bytes)}/{expected_total_bytes} bytes): perda de {expected_total_bytes - len(raw_bytes)} bytes na UART.")
+                break
             if len(raw_bytes) >= expected_total_bytes:
                 raw_bytes = raw_bytes[:expected_total_bytes]
                 is_valid, details = verify_binary_dump(raw_bytes)

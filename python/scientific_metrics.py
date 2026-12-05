@@ -422,14 +422,22 @@ def unwrap_sequence_numbers(seq_list: List[int], wrap_limit: Optional[int] = Non
             "dropped_packets": 0,
             "duplicate_packets": 0,
             "out_of_order_packets": 0,
+            "segment_breaks": 0,
             "loss_rate": 0.0,
             "anomalies": []
         }
+
+    # Salto para a frente maior do que isto sem rollover declarado nao e perda de RF:
+    # e uma mudanca de espaco de sequencias (ex.: outro emissor/reinado numa estrategia
+    # rotating-master, onde cada master tem o seu proprio contador de seq). Esses saltos
+    # abrem um novo segmento e nao sao contados como pacotes emitidos nem perdidos.
+    SEGMENT_BREAK_DELTA = 100000
 
     total_emitted = 0
     dropped = 0
     duplicates = 0
     out_of_order = 0
+    segment_breaks = 0
     anomalies = []
 
     for i in range(1, len(seq_list)):
@@ -440,8 +448,11 @@ def unwrap_sequence_numbers(seq_list: List[int], wrap_limit: Optional[int] = Non
 
         if s_curr >= s_prev:
             d = s_curr - s_prev
-            if d > 10000 and wrap_limit is None:
-                anomalies.append(f"Salto de sequencia anomalo em i={i}: {s_prev} -> {s_curr} (delta={d})")
+            if wrap_limit is None and d > SEGMENT_BREAK_DELTA:
+                # Mudanca de emissor/reinado (seq por-master): quebra de segmento, nao perda.
+                segment_breaks += 1
+                anomalies.append(f"Mudanca de segmento de sequencia em i={i}: {s_prev} -> {s_curr} (delta={d}); nao contada como perda")
+                continue
         else:
             # Rollover ou salto decrescente
             if wrap_limit:
@@ -452,6 +463,12 @@ def unwrap_sequence_numbers(seq_list: List[int], wrap_limit: Optional[int] = Non
             elif 50000 < s_prev <= 65536 and s_curr < 15000:
                 # 16-bit rollover padrão (65536)
                 d = (s_curr + 65536) - s_prev
+            elif (s_prev - s_curr) > SEGMENT_BREAK_DELTA:
+                # Salto decrescente enorme: outro emissor/reinado com contador proprio
+                # (seq por-master), nao um pacote fora de ordem. Quebra de segmento.
+                segment_breaks += 1
+                anomalies.append(f"Mudanca de segmento de sequencia em i={i}: {s_prev} -> {s_curr}; nao contada como fora de ordem")
+                continue
             else:
                 out_of_order += 1
                 anomalies.append(f"Salto de sequencia decrescente nao esperado em i={i}: {s_prev} -> {s_curr}")
@@ -473,6 +490,7 @@ def unwrap_sequence_numbers(seq_list: List[int], wrap_limit: Optional[int] = Non
         "dropped_packets": dropped,
         "duplicate_packets": duplicates,
         "out_of_order_packets": out_of_order,
+        "segment_breaks": segment_breaks,
         "loss_rate": round(loss_rate, 4),
         "anomalies": anomalies
     }

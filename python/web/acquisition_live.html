@@ -1,0 +1,863 @@
+<!doctype html>
+<html lang="pt">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SwarmLoc — Monitorização UWB (Live)</title>
+<style>
+  :root{
+    --bg:#0b0f14; --panel:#131a22; --panel2:#0f141b; --line:#243041;
+    --txt:#e6edf3; --muted:#8aa0b4; --accent:#5eead4; --accent2:#60a5fa;
+    --ok:#34d399; --warn:#fbbf24; --bad:#f87171; --na:#7b8b9b;
+  }
+  @media (prefers-color-scheme: light){
+    :root:not([data-theme="dark"]){
+      --bg:#f4f7fa; --panel:#ffffff; --panel2:#eef2f6; --line:#d7dee6;
+      --txt:#0f1b26; --muted:#4f6070; --accent:#0d9488; --accent2:#2563eb;
+      --ok:#047857; --warn:#a16207; --bad:#dc2626; --na:#64748b;
+    }
+  }
+  :root[data-theme="dark"]{ --bg:#0b0f14; }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--txt);font:14px/1.45 ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif;padding:16px}
+  h1{font-size:18px;margin:0 0 2px}
+  h2{font-size:15.5px;margin:22px 0 4px;padding-bottom:5px;border-bottom:1px solid var(--line)}
+  h3{font-size:12.5px;margin:14px 0 6px;color:var(--accent);text-transform:uppercase;letter-spacing:.04em}
+  .sub{color:var(--muted);font-size:12px;margin-bottom:12px}
+  .tabs{display:flex;gap:8px;margin-bottom:14px;flex-wrap:wrap}
+  .tab{font-size:12.5px;font-weight:650;padding:7px 14px;border-radius:999px;border:1px solid var(--line);background:var(--panel2);color:var(--muted);cursor:pointer}
+  .tab.active{color:var(--txt);border-color:var(--accent);background:color-mix(in srgb,var(--accent) 14%,transparent)}
+  .bar{display:flex;flex-wrap:wrap;gap:10px 18px;align-items:center;padding:10px 12px;background:var(--panel);border:1px solid var(--line);border-radius:10px;margin-bottom:14px}
+  .bar b{color:var(--txt)} .bar .k{color:var(--muted);font-size:12px}
+  .dot{width:9px;height:9px;border-radius:50%;display:inline-block;margin-right:6px;vertical-align:middle}
+  .dot.on{background:var(--ok)} .dot.off{background:var(--na)} .dot.err{background:var(--bad)}
+  .agg{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px;margin-bottom:16px}
+  .stat{background:var(--panel2);border:1px solid var(--line);border-radius:9px;padding:9px 11px}
+  .stat .lab{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.03em}
+  .stat .val{font-size:18px;font-weight:650;margin-top:3px;font-variant-numeric:tabular-nums}
+  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:12px}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:11px;overflow:hidden;min-width:0}
+  .card.loss{border-color:var(--bad)} .card.master{border-color:var(--accent2)} .card.offline{opacity:.6}
+  .chead{display:flex;justify-content:space-between;align-items:center;padding:10px 12px;border-bottom:1px solid var(--line);background:var(--panel2)}
+  .chead .port{font-weight:700;font-size:15px}
+  .chead .mod{color:var(--muted);font-size:12px}
+  .state{font-size:11px;font-weight:600;padding:2px 8px;border-radius:999px;white-space:nowrap}
+  .state.on{color:var(--ok);background:color-mix(in srgb,var(--ok) 16%,transparent)}
+  .state.off{color:var(--na);background:color-mix(in srgb,var(--na) 20%,transparent)}
+  .state.master{color:var(--accent2);background:color-mix(in srgb,var(--accent2) 18%,transparent)}
+  .state.bad{color:var(--bad);background:color-mix(in srgb,var(--bad) 16%,transparent)}
+  .state.warn{color:var(--warn);background:color-mix(in srgb,var(--warn) 16%,transparent)}
+  table{width:100%;border-collapse:collapse}
+  td{padding:5px 12px;border-top:1px solid var(--line);font-variant-numeric:tabular-nums}
+  td.k{color:var(--muted);width:56%}
+  td.v{text-align:right;font-weight:600}
+  td.v.bad{color:var(--bad)} td.v.ok{color:var(--ok)} td.v.na{color:var(--na);font-weight:500;font-style:italic}
+  td.v.warn{color:var(--warn)}
+  .tbox{overflow-x:auto;border:1px solid var(--line);border-radius:10px;background:var(--panel);margin:6px 0 10px}
+  .tbox table{min-width:760px;font-size:12.5px}
+  .tbox th{text-align:left;padding:6px 9px;background:var(--panel2);color:var(--txt);font-weight:600;font-size:11.5px;white-space:nowrap;border-bottom:1px solid var(--line)}
+  .tbox td{padding:5px 9px;border-top:1px solid var(--line);white-space:nowrap}
+  .tbox td.l{font-weight:650}
+  .n{font-variant-numeric:tabular-nums}
+  .na{color:var(--na);font-style:italic}
+  .bad{color:var(--bad)} .okc{color:var(--ok)} .warnc{color:var(--warn)} .muted{color:var(--muted)}
+  .age{color:var(--muted);font-size:11px;margin-left:4px}
+  .otag{display:inline-block;font-size:9px;font-weight:700;padding:0 5px;border-radius:999px;margin-left:5px;vertical-align:middle}
+  .otag.rx{color:var(--ok);background:color-mix(in srgb,var(--ok) 16%,transparent)}
+  .otag.calc{color:var(--accent2);background:color-mix(in srgb,var(--accent2) 16%,transparent)}
+  .otag.inf{color:var(--warn);background:color-mix(in srgb,var(--warn) 16%,transparent)}
+  .grp{padding:4px 12px;font-size:10.5px;letter-spacing:.05em;text-transform:uppercase;color:var(--accent);background:var(--panel2);border-top:1px solid var(--line)}
+  .rot{display:flex;flex-wrap:wrap;gap:6px 16px;align-items:center;padding:10px 12px;background:var(--panel);border:1px solid var(--line);border-radius:10px;margin-bottom:14px;font-size:13px}
+  .rot .big{font-weight:700;color:var(--accent2)}
+  .note{color:var(--muted);font-size:11.5px;margin-top:10px;padding:9px 12px;background:var(--panel2);border:1px solid var(--line);border-radius:9px}
+  .note b{color:var(--txt)}
+  .err{color:var(--bad);background:color-mix(in srgb,var(--bad) 12%,transparent);border:1px solid var(--bad);border-radius:9px;padding:10px 12px;margin-bottom:12px;display:none}
+  .empty{color:var(--muted);padding:14px;text-align:center;border:1px dashed var(--line);border-radius:10px}
+  .empty.small{padding:8px;font-size:12px}
+  code{background:var(--panel2);padding:1px 5px;border-radius:4px}
+  .hidden{display:none}
+  .legend{display:flex;flex-wrap:wrap;gap:6px 14px;font-size:11px;color:var(--muted);margin-bottom:12px}
+  .charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:10px;margin:6px 0 10px}
+  .chart{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:8px 10px;min-width:0}
+  .ctitle{font-size:12px;font-weight:650;margin-bottom:4px}
+  .csub{font-size:11px;color:var(--muted);margin-bottom:4px}
+  .svgc{width:100%;height:auto;display:block}
+  .svgc .ax{fill:var(--muted);font-size:10px}
+  .svgc .mk{stroke:var(--muted);stroke-dasharray:2 3;stroke-width:1;opacity:.55}
+  .svgc .zl{stroke:var(--line);stroke-width:1}
+  .legend2{display:flex;flex-wrap:wrap;gap:4px 10px;font-size:10.5px;color:var(--muted);margin-top:3px}
+  .legend2 i{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:4px;vertical-align:middle}
+  .strip{display:flex;gap:1px;height:12px;align-items:stretch;min-width:120px}
+  .strip span{flex:1;min-width:1px}
+  .s1{background:var(--ok)} .s0{background:var(--bad)} .sm{background:var(--na);opacity:.45} .smix{background:var(--warn)}
+  .tbox td.wrap{white-space:normal;min-width:220px}
+  .chips{display:flex;flex-wrap:wrap;gap:6px;margin:4px 0 8px}
+  .chip{font-size:11.5px;padding:3px 9px;border-radius:999px;border:1px solid var(--line);background:var(--panel2)}
+  ul.obs{margin:6px 0 0;padding-left:18px;font-size:12px;color:var(--muted)} ul.obs li{margin:2px 0}
+</style>
+</head>
+<body>
+  <a href="/" style="display:inline-flex;align-items:center;gap:6px;color:var(--accent2);text-decoration:none;font-size:12.5px;font-weight:650;margin-bottom:10px">← Voltar à página principal</a>
+  <h1 id="title">Monitorização UWB — Live</h1>
+  <div class="sub">Comportamento do enxame UWB em tempo real (<code>/api/live/status</code> + <code>/api/live/uwb_monitor</code>). Só valores reportados pelo backend — sem interpolação nem reconstrução. Idades calculadas com o relógio do servidor.</div>
+
+  <div class="tabs">
+    <button class="tab active" id="tabMon">Monitorização UWB</button>
+    <button class="tab" id="tabDiag">Diagnóstico UART</button>
+  </div>
+
+  <div id="err" class="err"></div>
+
+  <!-- ================= MONITORIZAÇÃO UWB ================= -->
+  <div id="viewMonitor">
+    <div class="legend">
+      Origem: <span class="otag rx">Rec</span> recebido no frame/linha ASCII
+      <span class="otag calc">Calc</span> calculado (backend ou página, fórmula indicada)
+      <span class="otag inf">Inf</span> estado inferido
+    </div>
+    <div class="bar">
+      <span><span id="mConnDot" class="dot off"></span><b id="mConn">—</b></span>
+      <span class="k">Online:</span><b id="mOnline">—</b>
+      <span class="k">Master:</span><b id="mMaster">—</b>
+      <span class="k">Sync <span class="otag calc">Calc</span>:</span><span id="mSync">—</span>
+      <span class="k" title="'Taxa RF' da última linha [TDOA:TX] do Master atual = s_master_tx_count/dt (beacons transmitidos com sucesso por segundo, uwb_tasks.c). NÃO é frequência de ranging.">Beacons TX do Master (fw) <span class="otag rx">Rec</span>:</span><b id="mTdoa">—</b>
+      <span class="k">Backend:</span><b id="mVer">—</b>
+      <span class="k">Latência API:</span><b id="mLat">—</b>
+      <span class="k">Atualizado:</span><b id="mUpd">—</b>
+    </div>
+
+    <div class="rot" id="rotBanner">
+      <span class="k">Rotação do Master <span class="otag inf">Inf</span>:</span>
+      <span>atual <b class="big" id="rotCur">—</b></span>
+      <span class="k">anterior</span><b id="rotPrev">—</b>
+      <span class="k">próximo</span><b id="rotNext">—</b>
+      <span class="k">motivo</span><b id="rotReason">—</b>
+      <span class="k">há</span><b id="rotAge">—</b>
+    </div>
+
+    <h2>1 · Estado geral do sistema</h2>
+    <div class="grid" id="modGrid"></div>
+    <div id="modEmpty" class="empty hidden"></div>
+
+    <!-- ===== ÁREA 2 ===== -->
+    <h2>2 · Comunicação e protocolo</h2>
+    <div class="sub" id="winNote">—</div>
+    <h3>Mensagens por módulo e por tipo <span class="otag calc">Calc</span> <span class="muted" style="text-transform:none;letter-spacing:0">contagem na janela ÷ duração da janela</span></h3>
+    <div class="tbox"><table id="tblComm"></table></div>
+    <details class="note"><summary><b>Métricas do backend com semântica mista</b> (<code>f_rf_event_hz</code>) — não usar como frequência RF homogénea</summary>
+      <div class="tbox"><table id="tblMixed"></table></div>
+      <code>f_rf_event_hz</code> é, por nó e conforme os dados disponíveis numa janela de 3 s, a "Taxa RF" de TX (Master), a "Freq RF" de RX (Slave), o avanço de seq ou as chegadas ao host. O backend não indica qual foi usada; os valores de módulos diferentes não são comparáveis. As frequências com fonte identificada estão na tabela acima.
+    </details>
+    <div class="charts" id="chartsComm"></div>
+    <h3>Transições Master/Slave <span class="otag rx">Rec</span> <span class="muted" style="text-transform:none;letter-spacing:0">anúncios [SWARM:ROLE] agrupados por (epoch, ronda)</span></h3>
+    <div class="chips" id="rotChips"></div>
+    <div class="tbox"><table id="tblRot"></table></div>
+    <h3>Observações</h3>
+    <ul class="obs" id="obsComm"></ul>
+    <div class="note">
+      <b>Leitura:</b> <b>RX 7B</b> = um frame binário por beacon recebido; o 7B <b>não transporta o emissor</b>. <b>RX ASCII</b> = linha <code>[TDOA:RX]</code> com emissor recebido, emitida no máximo 1× por intervalo de impressão do firmware (throttled). <b>TX</b> = linha <code>[TDOA:TX]</code> do próprio módulo a anunciar a emissão do seu beacon (não é medição).
+      <b>Δseq</b> é informativo: a sequência é por transmissor e o fluxo mistura transmissores e é decimado — <b>Δseq&gt;1 não é perda de mensagens</b>.
+      <br><b>Frequências (F11), uma por fonte, nunca fundidas:</b>
+      <b>TX Master (fw)</b> <span class="otag rx">Rec</span> = "Taxa RF" da linha <code>[TDOA:TX]</code> do Master = <code>s_master_tx_count / dt</code>.
+      <b>Avanço seq Master</b> <span class="otag calc">Calc</span> = Δseq / ΔTL entre a primeira e a última linha <code>[TDOA:TX]</code> do mesmo Master na janela, sem rotação entre elas.
+      <b>RX (fw)</b> <span class="otag rx">Rec</span> = "Freq RF" da linha <code>[TDOA:RX]</code> = <code>s_slave_rx_count / dt</code> entre impressões (beacons processados pelo Slave/s).
+      <b>RX 16B (host)</b> <span class="otag calc">Calc</span> = frames 16B RX (não TWR) chegados ao backend nos últimos 2 s ÷ 2 s ("—" enquanto a janela não está completa).
+      <code>f_rf_event_hz</code> do backend <b>não é homogénea</b>: usa a "Taxa RF" de TX no Master, a "Freq RF" de RX num Slave, ou o avanço de seq/chegadas no host quando não há linha — por isso foi retirada da tabela principal e está na secção recolhida acima.
+      <code>f_uart_observed_hz</code> = (n−1)/span das chegadas ao host de atualizações em modo TDoA nos últimos 3 s (não é frequência RF).
+    </div>
+
+    <!-- ===== ÁREA 3 ===== -->
+    <h2>3 · Sincronização temporal</h2>
+    <h3>Offset TG−TL e estado do relógio <span class="muted" style="text-transform:none;letter-spacing:0">tabela e gráfico usam as mesmas amostras 16B</span></h3>
+    <div class="tbox"><table id="tblSync"></table></div>
+    <div class="charts" id="chartsSync"></div>
+    <h3>Offset e drift por reinado do Master <span class="otag calc">Calc</span> <span class="muted" style="text-transform:none;letter-spacing:0">mediana (N) por módulo; reinados delimitados pelos anúncios [SWARM:ROLE] recebidos</span></h3>
+    <div class="tbox"><table id="tblReign"></table></div>
+    <h3>Timestamps ASCII implausíveis <span class="otag calc">Calc</span> <span class="muted" style="text-transform:none;letter-spacing:0">identificados e mantidos visíveis — excluídos apenas da comparação com o 16B</span></h3>
+    <div class="tbox"><table id="tblAsciiRej"></table></div>
+    <h3>β — offset entre contadores DW3000 <span class="otag rx">Rec</span> <span class="muted" style="text-transform:none;letter-spacing:0">outro domínio de relógio: não comparável com TG−TL</span></h3>
+    <div class="tbox"><table id="tblBeta"></table></div>
+    <div class="charts" id="chartsBeta"></div>
+    <h3>Evolução do estado de sincronização <span class="otag rx">Rec</span> <span class="muted" style="text-transform:none;letter-spacing:0">flag sync dos frames 16B do histórico, 1 célula por segundo (verde todos ✓ · vermelho todos ✗ · âmbar misto · cinzento sem frames)</span></h3>
+    <div class="tbox"><table id="tblStrip"></table></div>
+    <h3>Eventos de sincronização</h3>
+    <div class="tbox"><table id="tblSyncEv"></table></div>
+    <div class="note">
+      <b>Offset TG−TL</b> <span class="otag calc">Calc</span> = <code>signed32(TG − TL)</code> em µs dos frames <b>16B</b> (com checksum; robusto ao wrap de 71,6 min), 1 frame real a cada ≥ 200 ms, sem interpolação. É a correção aplicada pelo próprio módulo, não ground-truth.
+      <b>Estados (F2):</b> com o flag <code>sync_ok=0</code> o firmware faz <b>TG = TL</b> — o 0 resultante <b>não é um offset medido</b> e fica fora do gráfico e das medianas (contado à parte); no <b>Master</b> TG = TL por definição (referência). A referência muda a cada rotação (tracejado; Master de cada amostra = <code>master_rotation</code> do backend no instante do frame <span class="otag inf">Inf</span>).
+      <b>Timestamps ASCII (F1)</b>: as linhas não têm checksum; cada <code>[TL|TG]</code> é verificado (|TG−TL| ≤ 10 s; TL monotónico e coerente com o relógio do host ±2 s face à última linha aceite; TL e TG a ±1,5 s do frame 16B mais próximo extrapolado pelo host). As falhas aparecem na tabela própria com o motivo; nenhuma é apagada.
+      <b>β</b> <span class="otag rx">Rec</span> = "Offset (Beta)" do modelo Kalman entre os contadores <b>DW3000</b> de 40 bits (wrap a cada ~17,2 s) — domínio diferente de TL/TG, por isso em secção própria.
+      <b>Drift</b> <span class="otag rx">Rec</span> vem de linhas ASCII (throttled) — não existe por frame; a coluna "intervalo" mostra a cadência real de atualização. O drift é relativo ao Master com que o módulo sincronizou; na tabela por reinado é agrupado pelo Master anunciado.
+      <b>Eventos (P6)</b>: as transições do flag sync e as lacunas de telemetria são <span class="otag inf">Inf</span>, detetadas pelo backend em <b>todos</b> os frames 16B RX; o instante da transição <b>não é conhecido</b> — mostra-se a última observação anterior, a primeira posterior e a duração do intervalo. Uma lacuna &gt; 0,25 s (ex.: reinado como Master, sem RX de beacons) é apresentada como lacuna, nunca como perda de sync. "A aguardar calibração" é <span class="otag rx">Rec</span> (linha RX do firmware, hora de chegada ao host).
+      <b>Sincronização (P5)</b>: confirmada só com um frame 16B RX há ≤ 0,25 s com <code>sync_ok=1</code>; todas as idades vêm do mesmo instante do backend. O Master atual é apresentado à parte (referência temporal).
+      <b>Offset atual (P1/P2)</b>: mediana só das amostras do reinado atual com o Master atual como referência (N ≥ 5, intervalo e idade indicados); um módulo que é Master mostra o último offset <i>enquanto Slave</i>, com a referência antiga.
+    </div>
+
+    <!-- ===== ÁREA 4 ===== -->
+    <h2>4 · Ranging TDoA</h2>
+    <div class="chips" id="rangeChips"></div>
+    <div class="tbox"><table id="tblRange"></table></div>
+    <h3>Flags dos frames 7B na janela do backend <span class="otag rx">Rec</span> <span class="muted" style="text-transform:none;letter-spacing:0">4 estados (sync, dist) · classificação F7</span></h3>
+    <div class="tbox"><table id="tblFlags"></table></div>
+    <h3>Ligações com emissor comprovado (linhas RX ASCII) — desfechos e estabilidade</h3>
+    <div class="sub" id="linkNote">—</div>
+    <div class="tbox"><table id="tblLinks"></table></div>
+    <div class="charts" id="chartsRange"></div>
+    <div class="note">
+      <b>Três níveis distintos (F6):</b>
+      <b>Medição</b> <span class="otag rx">Rec</span> = flags do próprio frame (<code>sync_ok</code>, <code>valid_dist</code>);
+      <b>Estado do ranging (P3)</b> <span class="otag calc">Calc</span> = todos os frames 16B RX (não TWR) dos <b>últimos 1 s</b>, contados no backend; fração válida = válidas com sync ÷ <b>frames com <code>sync_ok=1</code> na janela</b> (denominador indicado).
+      Estados: <i>desconhecido — sem amostras</i> (nenhum frame) · <i>desconhecido — sem telemetria recente</i> (último frame &gt; 0,25 s) · <i>a aguardar sincronização</i> (último frame com sync 0) · <i>amostras insuficientes</i> (&lt; 50 frames com sync) · <i>medições válidas consistentes</i> (≥ 90 %) · <i>degradado</i> (5–90 %) · <i>medições rejeitadas</i> (&lt; 5 %).
+      Os limites são <b>critérios desta aplicação</b>, configuráveis no backend, e não propriedades do firmware; fundamentam-se na captura real de 74 s (fração válida por janela de 1 s bimodal: &lt; 5 % ou ≥ 90 %; intervalo entre frames 16B com p99,9 de 64–73 ms);
+      <b>Histórico</b> <span class="otag calc">Calc</span> = contagens na janela do buffer do backend (duração indicada; pode abranger rotações).
+      <br><b>Classificação 7B (F7, alteração documentada do backend):</b> <code>OK</code> (sync=1, dist=1); <code>SYNC_INVALID</code> (sync=0); <code>DIST_REJECTED</code> (sync=1, dist=0: o firmware rejeitou a distância — fora de [0,05; 30) m ou sync demasiado antiga; o 7B não diz qual). Substitui o antigo <code>AWAITING_SYNC</code>, que fundia os dois casos.
+      <br><b>Distâncias (F10):</b> <b>Distância 1-via (OWR) recebida</b> (<code>dist_m</code>) = <code>c·(rx − tx)</code> projetado para o tempo do Master ativo; <b>Bruta (= recebida)</b> (<code>raw_dist_m</code>) = cópia, nenhuma correção é aplicada; <b>Referência TWR do recetor (última sincronização)</b> = <code>ref_dist_m</code> do backend (última distância DS-TWR de sincronização do recetor; "—" se não existir). <b>Não existe distância compensada</b> na telemetria atual. <b>ToF 1-via (OWR)</b> = ToF do beacon, não TDoA multiâncora.
+      <br><b>Desfechos RX (F8)</b> <span class="otag rx">Rec</span> vêm do texto do firmware: válida, "fora de [0.05, 30) m", "sincronismo demasiado antigo", "a aguardar calibração" (com o ToF bruto das rejeitadas). <b>"Rejeição sistemática"</b> <span class="otag calc">Calc</span> = ≥ 5 linhas na janela e todas fora de janela.
+      <b>Estatísticas (μ, σ populacional)</b> usam apenas amostras válidas de <b>uma única ligação</b>; <b>censura (F9)</b>: só entram distâncias ≥ 0,05 m — se a ligação tem rejeições "fora de janela", a cauda inferior foi cortada, μ fica enviesada para cima e σ subestimada.
+      <br><b>PDR fw (F12)</b> <span class="otag rx">Rec</span> = <code>s_slave_rx_count / (seq_atual − seq_da_impressão_anterior)</code> — razão RX / avanço do contador do emissor, <b>não é taxa de perda RF</b>. É marcado inválido quando houve rotação entre impressões, quando o emissor mudou (contadores diferentes) ou quando a seq não avançou (o firmware mantém o valor anterior).
+      A trilateração/posição não é calculada pelos módulos nem nesta página.
+    </div>
+  </div>
+
+  <!-- ================= DIAGNÓSTICO UART (preservado) ================= -->
+  <div id="viewDiag" class="hidden">
+    <div class="sub">Pipeline reader/processor por porta · <code>/api/live/status → acquisition_health</code>. Distingue recebido/enfileirado/processado; overflow, ressync e erros sempre visíveis.</div>
+    <div class="bar">
+      <span><span id="connDot" class="dot off"></span><b id="connState">—</b></span>
+      <span class="k">Backend:</span><b id="algoVer">—</b>
+      <span class="k">Baud:</span><b id="baud">—</b>
+      <span class="k">Portas ligadas:</span><b id="nPorts">—</b>
+      <span class="k">Veredito:</span><b id="verdict">—</b>
+      <span class="k">Camada de perda:</span><b id="lossLayer">—</b>
+      <span class="k">Atualizado:</span><b id="updated">—</b>
+    </div>
+    <div class="agg" id="agg"></div>
+    <div class="grid" id="grid"></div>
+    <div id="emptyMsg" class="empty hidden"></div>
+    <div class="note">
+      <b>Transparência:</b> <b>Recebidos</b> = bytes lidos da UART; <b>Enfileirados</b> = colocados na fila; <b>Processados</b> = consumidos pelo parser — campos distintos, nunca igualados. <b>Descartados (overflow)</b>, <b>ressincronizações</b> e <b>erros</b> são sempre mostrados (vermelho quando &gt;0). <b>Ocupação atual da fila</b> não é exposta pelo backend (só high-watermark) — marcada <i>—</i>. A classificação de perda (<code>loss_layer</code>) é do backend, não uma causa física comprovada.
+    </div>
+  </div>
+
+<script src="live_uwb_logic.js"></script>
+<script>
+"use strict";
+const L = globalThis.LiveUwbLogic;
+const NODE_HINT = {"COM6":"A","COM5":"B","COM7":"C","COM4":"D","COM13":"E","COM14":"F"};
+const KNOWN_PORTS = ["COM6","COM5","COM7","COM4","COM13","COM14"];
+const NODE_IDS = ["0001","0002","0003","0004","0005","0006"];
+const NODE_COLOR = {"0001":"#60a5fa","0002":"#34d399","0003":"#fbbf24","0004":"#f472b6","0005":"#a78bfa","0006":"#fb923c"};
+const HIST_S = 180;          // histórico visível nos gráficos (s)
+const LINK_WIN_S = 60;       // janela das estatísticas por ligação (s)
+const OFFSET_REIGN_NMIN = 5; // P1: N mínimo de offsets medidos no reinado atual (≈1 s de amostras 16B a 5/s; critério da aplicação)
+const $ = id => document.getElementById(id);
+const fmtInt = n => (n===null||n===undefined||Number.isNaN(n)) ? null : Number(n).toLocaleString("pt-PT");
+const naCell = "<td class='v na'>—</td>";
+const NA = "<span class='na'>—</span>";
+function kib(b){ if(b===null||b===undefined) return null; if(b<1024) return b+" B"; if(b<1048576) return (b/1024).toFixed(1)+" KiB"; return (b/1048576).toFixed(2)+" MiB"; }
+function cell(val,{bad=false,ok=false,warn=false}={}){ if(val===null||val===undefined) return naCell; const cls=bad?"bad":ok?"ok":warn?"warn":""; return `<td class="v ${cls}">${val}</td>`; }
+const otag = t => `<span class="otag ${t}">${t==="rx"?"Rec":t==="calc"?"Calc":"Inf"}</span>`;
+const esc = s => String(s==null?"":s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const hx = id => id ? "0x"+id : "—";
+function fnum(v,d=2){ return (v===null||v===undefined||Number.isNaN(v)) ? null : Number(v).toFixed(d); }
+function ageS(sec){ if(sec===null||sec===undefined||Number.isNaN(sec)) return ""; if(sec<0) sec=0; return sec<60 ? sec.toFixed(1)+" s" : (sec/60).toFixed(1)+" min"; }
+function ageSpan(t){ return (t==null||SRV.now==null) ? "" : `<span class="age">há ${ageS(SRV.now-t)}</span>`; }
+function hhmmss(t){ return t ? new Date(t*1000).toLocaleTimeString("pt-PT") : "—"; }
+function signed32(d){ return ((d + 2147483648) % 4294967296 + 4294967296) % 4294967296 - 2147483648; }
+// F10: referência TWR do recetor (ref_dist_m do backend = última distância DS-TWR de sincronização);
+// None → "—". Não é uma compensação da medição TDoA.
+function twrRefCell(v){ return (v!=null && v>0) ? v.toFixed(3)+" m" : `<span class="na" title="sem referência TWR no backend">—</span>`; }
+const hz = (v,d=1) => v==null ? null : v.toFixed(d)+" Hz";
+
+let lastStatus = null, lastMon = null, mode = "mon";
+let LEADER = L.leaderView(null);   // C-R1a: identificação do Master (none / candidate / confirmed)
+const SRV = { now: null, latency: null };
+
+// ---------- Histórico acumulado no cliente (dedupe por id de mensagem) ----------
+const H = { nodes:{}, trans:new Map(), roleLastId:0, rotKeys:new Set(), rotSampled:0, syncEv:[], evLastId:0, openedAt:null, streamId:null, breaks:[] };
+function NH(nid){
+  if(!H.nodes[nid]) H.nodes[nid] = { drift:[], off:[], beta:[], rx:[], bin7:[], rates:[], sync:[], m16:[],
+    last:{drift:0, off:0, beta:0, rx:0, bin7:0, m16:0}, awaitCount:0 };
+  return H.nodes[nid];
+}
+function trimByTime(arr, keepS){ const lim=(SRV.now||0)-keepS; let i=0; while(i<arr.length && arr[i][0]<lim) i++; if(i>0) arr.splice(0,i); }
+function ingest(mon){
+  SRV.now = mon.server_epoch;
+  // Os ids de mensagens/eventos recomeçam quando o backend arranca ou faz clear_data (stream_id muda):
+  // reiniciar os cursores de deduplicação (senão os ids novos, mais baixos, seriam ignorados) e marcar
+  // uma quebra de continuidade dos reinados (anúncios durante a paragem não foram recebidos).
+  if(mon.stream_id!==H.streamId){
+    if(H.streamId!==null){
+      H.roleLastId=0; H.evLastId=0;
+      for(const k in H.nodes){ const l=H.nodes[k].last; l.drift=0; l.off=0; l.beta=0; l.rx=0; l.bin7=0; }
+      H.breaks.push(mon.stream_started_epoch!=null ? mon.stream_started_epoch : SRV.now);
+    }
+    H.streamId=mon.stream_id;
+  }
+  if(H.openedAt===null) H.openedAt = SRV.now;
+  for(const nid of NODE_IDS){
+    const n = mon.nodes[nid]; if(!n) continue;
+    const h = NH(nid), span = mon.window.span_s;
+    for(const d of n.drift){ if(d.id>h.last.drift){ h.drift.push([d.epoch,d.ppm,d.kind,d.ref]); h.last.drift=d.id; } }
+    // ASCII [TL|TG]: guardados com a verificação de plausibilidade do backend (F1), nunca apagados
+    for(const t of n.ascii_ts){ if(t.id>h.last.off){ h.off.push([t.epoch,(t.t_global_us-t.t_local_us)/1000,t.kind,t.plausible,t.checks_failed||[],t.t_local_us,t.t_global_us,t.text||"",t.xcheck_16b]); h.last.off=t.id; } }
+    // 16B (checksum): série única do offset para tabela e gráfico (F1/F3)
+    for(const s of (n.mini16||[])){ if(s.epoch>h.last.m16){ h.m16.push(s); h.last.m16=s.epoch; } }
+    for(const b of n.beta){ if(b.id>h.last.beta){ h.beta.push([b.epoch,b.ms,b.ticks]); h.last.beta=b.id; } }
+    for(const r of n.rx_ascii){ if(r.id>h.last.rx){ r.dst=nid; h.rx.push([r.epoch,r]); h.last.rx=r.id;
+        if(r.sync_state==="awaiting_sync"){ h.awaitCount++; H.syncEv.push({t:r.epoch,nid,kind:"rec",txt:"linha RX \"a aguardar calibração\" (beacon de "+hx(r.src)+")"}); } } }
+    for(const s of n.rx_bin7_valid_samples){ if(s.id>h.last.bin7){ h.bin7.push([s.epoch,s.dist_m]); h.last.bin7=s.id; } }
+    const c = n.counts||{}; const tot = Object.values(c).reduce((a,b)=>a+b,0);
+    h.rates.push([SRV.now,(c.rx_bin7||0)/span,(n.rx_bin7_valid||0)/span,tot/span]);
+    trimByTime(h.drift,HIST_S); trimByTime(h.off,HIST_S); trimByTime(h.beta,HIST_S);
+    trimByTime(h.rx,Math.max(HIST_S,LINK_WIN_S)); trimByTime(h.bin7,HIST_S); trimByTime(h.rates,HIST_S); trimByTime(h.sync,HIST_S);
+    { const lim=(SRV.now||0)-HIST_S; let i=0; while(i<h.m16.length && h.m16[i].epoch<lim) i++; if(i>0) h.m16.splice(0,i); }
+  }
+  // Transições: evidência recebida [SWARM:ROLE], agrupada por (epoch do enxame, ronda)
+  for(const r of mon.swarm_role){
+    if(r.id<=H.roleLastId) continue; H.roleLastId = r.id;
+    const key = (r.swarm_epoch!=null && r.round!=null) ? r.swarm_epoch+"|"+r.round : "id"+r.id;
+    const tr = H.trans.get(key) || {key, t:r.epoch, epoch:r.swarm_epoch, round:r.round, assumed:null, ceded:null, next:null};
+    if(r.assumed){ tr.assumed=r.node_id; tr.next=r.next_master; tr.t=r.epoch; }
+    if(r.ceded){ tr.ceded=r.node_id; if(!tr.assumed) tr.t=r.epoch; }
+    H.trans.set(key,tr);
+  }
+  const lim = (SRV.now||0)-3600; for(const [k,v] of H.trans){ if(v.t<lim) H.trans.delete(k); }
+  // master_rotation (backend, amostrado a cada pedido): chave (current, last_change_epoch)
+  const mr = mon.master_rotation||{};
+  if(mr.current_master_id && mr.last_change_epoch){ const k=mr.current_master_id+"|"+mr.last_change_epoch; if(!H.rotKeys.has(k)){ H.rotKeys.add(k); H.rotSampled++; } }
+  // P6: transições e lacunas detetadas pelo backend em TODOS os frames 16B RX, com intervalo de incerteza
+  for(const ev of (mon.sync_events||[])){
+    if(ev.id<=H.evLastId) continue; H.evLastId=ev.id;
+    H.syncEv.push({t:ev.t_after, nid:ev.node_id, kind:"inf", ev});
+  }
+  if(H.syncEv.length>300) H.syncEv.splice(0,H.syncEv.length-300);
+}
+function transList(){ return Array.from(H.trans.values()).filter(t=>t.assumed||t.ceded).sort((a,b)=>a.t-b.t); }
+
+// ---------- gráfico de pontos (sem linhas a ligar amostras = sem interpolação visual) ----------
+function fmtAxis(v){ const a=Math.abs(v); return a>=100?v.toFixed(0):a>=10?v.toFixed(1):v.toFixed(2); }
+function scatter(series,{title="",sub="",unit="",markers=[],h=150,floor=null}={}){
+  const W=620, Hh=h, pl=52, pr=8, pt=8, pb=18; const now=SRV.now||0, x0=now-HIST_S;
+  const ys=[]; series.forEach(s=>s.pts.forEach(p=>{ if(p[0]>=x0 && p[1]!=null && isFinite(p[1])) ys.push(p[1]); }));
+  if(!ys.length) return `<div class="chart"><div class="ctitle">${title}</div><div class="csub">${sub}</div><div class="empty small">Sem amostras recebidas na janela de ${HIST_S} s</div></div>`;
+  // P4: a margem visual não é rotulada nem ultrapassa o limite inferior declarado (floor); os rótulos são o mín./máx. reais dos dados
+  const ax=L.axisExtent(ys, floor); const lo=ax.lo, hi=ax.hi;
+  const X=t=>pl+(t-x0)/HIST_S*(W-pl-pr), Y=v=>pt+(hi-v)/(hi-lo)*(Hh-pt-pb);
+  let g="";
+  markers.forEach(t=>{ if(t>=x0&&t<=now) g+=`<line class="mk" x1="${X(t).toFixed(1)}" x2="${X(t).toFixed(1)}" y1="${pt}" y2="${Hh-pb}"/>`; });
+  if(lo<0&&hi>0) g+=`<line class="zl" x1="${pl}" x2="${W-pr}" y1="${Y(0).toFixed(1)}" y2="${Y(0).toFixed(1)}"/>`;
+  series.forEach(s=>s.pts.forEach(p=>{ if(p[0]>=x0 && p[1]!=null && isFinite(p[1])) g+=`<circle cx="${X(p[0]).toFixed(1)}" cy="${Y(p[1]).toFixed(1)}" r="2" fill="${s.color}"/>`; }));
+  g+=`<text class="ax" x="2" y="${(Y(ax.dataHi)+4).toFixed(1)}">máx ${fmtAxis(ax.dataHi)}${unit}</text><text class="ax" x="2" y="${(Y(ax.dataLo)+3).toFixed(1)}">mín ${fmtAxis(ax.dataLo)}${unit}</text>`;
+  g+=`<text class="ax" x="${pl}" y="${Hh-4}">−${HIST_S} s</text><text class="ax" x="${W-pr-34}" y="${Hh-4}">agora</text>`;
+  const leg = series.map(s=>`<span><i style="background:${s.color}"></i>${s.label} (${s.pts.filter(p=>p[0]>=x0).length})</span>`).join("");
+  return `<div class="chart"><div class="ctitle">${title}</div><div class="csub">${sub}</div><svg class="svgc" viewBox="0 0 ${W} ${Hh}" role="img" aria-label="${esc(title)}">${g}</svg><div class="legend2">${leg}</div></div>`;
+}
+function spark(vals, color){
+  if(vals.length<1) return NA;
+  const W=120, Hh=22, now=SRV.now||0, x0=now-LINK_WIN_S; const ys=vals.map(v=>v[1]);
+  let lo=Math.min(...ys), hi=Math.max(...ys); if(lo===hi){ lo-=0.01; hi+=0.01; }
+  const pts=vals.map(v=>`<circle cx="${(2+(v[0]-x0)/LINK_WIN_S*(W-4)).toFixed(1)}" cy="${(2+(hi-v[1])/(hi-lo)*(Hh-4)).toFixed(1)}" r="1.7" fill="${color}"/>`).join("");
+  return `<svg width="${W}" height="${Hh}" viewBox="0 0 ${W} ${Hh}">${pts}</svg>`;
+}
+
+// ---------- ÁREA 1 — Estado geral (cartões mantidos) ----------
+function moduleCard(nid, node, mf, curMaster, monNode, span){
+  const online = node ? !!node.is_online : false;
+  // Papel ao vivo = master_rotation (inferido), NÃO node.role (identidade/último conhecido).
+  const isMaster = (curMaster && nid===curMaster);
+  const port = node ? node.port : "";
+  const hint = NODE_HINT[port] ? (NODE_HINT[port]+" · ") : "";
+  const roleTxt = curMaster ? (isMaster?"Master"+LEADER.suffix:"Slave") : "—";
+  const modeTxt = node ? (node.mode || "—") : "—";
+  const dt = node ? node.dt_sec : null;
+  const stateCls = isMaster ? "master" : (online ? "on" : "off");
+  const stateTxt = isMaster ? "MASTER"+LEADER.suffix : (online ? "online" : "offline");
+
+  // P5: estado e idades do backend, todos relativos ao mesmo server_epoch do /uwb_monitor
+  const tel = monNode ? monNode.telemetry : null;
+  const fresh = !!(tel && tel.fresh);
+  let syncCell;
+  if(isMaster) syncCell = `<td class="v" style="color:var(--accent2)">MASTER${LEADER.suffix} — referência temporal</td>`;
+  else if(!tel || tel.state==="NO_INFO") syncCell = `<td class="v na">sem informação (nenhum 16B RX)</td>`;
+  else { const lb=L.TELEMETRY_LABEL[tel.state]; syncCell = `<td class="v ${tel.state==="SYNC_CONFIRMED"?"ok":tel.state==="SYNC_INVALID"?"bad":"warn"}" title="${esc(lb.txt)}">${tel.state==="SYNC_CONFIRMED"?"✓ confirmada":tel.state==="SYNC_INVALID"?"✗ inválida":"desconhecido"} <span class="age">16B há ${ageS(tel.last_16b_age_s)}${tel.last_sync1_age_s!=null?" · ✓ há "+ageS(tel.last_sync1_age_s):""}</span></td>`; }
+  const distVal = (fresh && tel.last_dist_valid && tel.last_dist_m!=null) ? tel.last_dist_m.toFixed(3)+" m" : null;
+  const rx16 = monNode && monNode.rates ? monNode.rates.rx16_host.hz : null;   // F11: últimos 2 s (host)
+  const fuart = node ? node.f_uart_observed_hz : null;
+  const commLabel = !online ? ((dt!=null) ? `sem dados há ${dt} s` : "sem dados") : (node.comm_state_label || "ativo");
+
+  const rows =
+    `<tr><td class="k">Comunicação ${otag("inf")}</td>${cell(commLabel,{bad:!online,ok:online})}</tr>`+
+    `<tr><td class="k">Papel ${otag("inf")} / modo ${otag("rx")}</td><td class="v">${roleTxt} · ${modeTxt}</td></tr>`+
+    `<tr><td class="k">Sincronização (16B) ${otag("rx")}</td>${syncCell}</tr>`+
+    `<tr><td class="k" title="frames 16B RX (não TWR) chegados ao backend nos últimos 2 s ÷ 2 s">RX 16B/s (host, 2 s) ${otag("calc")}</td>${cell(rx16!=null?rx16.toFixed(0)+" /s":null)}</tr>`+
+    `<tr><td class="k" title="f_uart_observed_hz: (n−1)/span das chegadas ao host de atualizações em modo TDoA nos últimos 3 s — não é frequência RF">Atualizações TDoA no backend ${otag("calc")}</td>${cell(fuart!=null?fuart.toFixed(1)+" /s":null)}</tr>`+
+    `<tr><td class="k">Última seq (16B RX) ${otag("rx")}</td>${fresh?cell(fmtInt(tel.last_seq)):naCell}</tr>`+
+    `<tr><td class="k">Última dist válida (16B) ${otag("rx")}</td>${distVal?cell(distVal,{ok:true}):naCell}</tr>`+
+    `<tr><td class="k">Pacotes (sessão) ${otag("rx")}</td>${cell(fmtInt(node?node.packet_count:null))}</tr>`;
+
+  return `<div class="card ${isMaster?'master':''} ${online?'':'offline'}">
+    <div class="chead"><div><div class="port">0x${nid}${port?(" · "+port):""}</div><div class="mod">${hint}módulo</div></div>
+      <span class="state ${stateCls}">${stateTxt}</span></div>
+    <table>${rows}</table></div>`;
+}
+
+function renderStatusBar(d, mon){
+  const nodes = d.nodes || {}, mfs = d.mini_frames || {};
+  $("mConnDot").className = "dot "+(d.is_connected?"on":"off");
+  $("mConn").textContent = d.is_connected ? "Ligado" : "Sem portas ligadas";
+  $("mOnline").textContent = NODE_IDS.filter(n => nodes[n] && nodes[n].is_online).length+" / 6";
+  const mr = (mon && mon.master_rotation) || d.master_rotation || {};
+  const curM = mr.current_master_id;
+  // P5: Master separado; Slaves por categoria; frescura = último 16B RX <= telemetry_fresh_s (mesma referência temporal)
+  if(mon){
+    const tel={}; NODE_IDS.forEach(n=>{ tel[n]=mon.nodes[n]?mon.nodes[n].telemetry:null; });
+    const S=L.syncSummary(tel, curM, NODE_IDS); const fs=(mon.meta&&mon.meta.telemetry_fresh_s)||0.25;
+    const lst=a=>a.length?" ("+a.map(hx).join(", ")+")":"";
+    $("mSync").innerHTML = `Slaves com sync confirmada (16B ≤ ${fs} s): <b>${S.confirmed.length} / ${S.slaves}</b>`+
+      (S.lastSyncedNotRecent.length?` · <span class="warnc">último estado sincronizado, sem telemetria recente: ${S.lastSyncedNotRecent.length}${lst(S.lastSyncedNotRecent)}</span>`:"")+
+      (S.invalid.length?` · <span class="bad">sync inválida: ${S.invalid.length}${lst(S.invalid)}</span>`:"")+
+      (S.noInfo.length?` · <span class="na">sem informação suficiente: ${S.noInfo.length}${lst(S.noInfo)}</span>`:"")+
+      (S.master?` · Master ${hx(S.master.nid)}${LEADER.suffix}: referência temporal (não contado)`:" · Master desconhecido");
+  } else $("mSync").textContent="—";
+  // C-R1a: confirmado só com anúncio [SWARM:ROLE] (Rec); candidato inferido de outra telemetria (Inf)
+  LEADER = L.leaderView(mr);
+  $("mMaster").innerHTML = LEADER.state==="none" ? `<span class="na">sem identificação</span>`
+    : `<span class="${LEADER.confirmed?"":"warnc"}">${esc(LEADER.label)}</span> ${otag(LEADER.tag)}`;
+  // F11: TX do Master atual a partir da sua própria linha [TDOA:TX] (não do máximo por nó do backend)
+  const txm = (mon && curM && mon.nodes[curM] && mon.nodes[curM].rates) ? mon.nodes[curM].rates.tx_master_fw : null;
+  $("mTdoa").textContent = (txm && txm.emitter===curM) ? txm.hz.toFixed(0)+" /s (há "+ageS(SRV.now-txm.epoch)+")" : "—";
+  $("mVer").textContent = d.algo_version || "—";
+  $("mLat").textContent = SRV.latency!=null ? SRV.latency.toFixed(0)+" ms" : "—";
+  $("mUpd").textContent = SRV.now ? hhmmss(SRV.now)+" (servidor)" : "—";
+  $("rotCur").textContent = hx(curM);
+  $("rotPrev").textContent = hx(mr.prev_master_id);
+  $("rotNext").textContent = hx(mr.next_master_id);
+  $("rotReason").textContent = mr.last_change_reason || "—";
+  $("rotAge").textContent = (mr.last_change_epoch && SRV.now!=null) ? ageS(SRV.now - mr.last_change_epoch/1000) : "—";
+  return curM;
+}
+
+function renderArea1(d, mon, curM){
+  const nodes = d.nodes || {}; const grid = $("modGrid"), empty = $("modEmpty");
+  const anyNode = NODE_IDS.some(n => nodes[n]);
+  if(!anyNode && !(d.connected_ports||[]).length){ grid.innerHTML=""; empty.classList.remove("hidden"); empty.textContent="Sem nós conhecidos nem portas ligadas."; return; }
+  empty.classList.add("hidden");
+  grid.innerHTML = NODE_IDS.map(n => moduleCard(n, nodes[n], (d.mini_frames||{})[nodes[n]&&nodes[n].port], curM, mon?mon.nodes[n]:null, mon?mon.window.span_s:null)).join("");
+}
+
+// ---------- ÁREA 2 — Comunicação e protocolo ----------
+// 3.3: valor TX Master = papel NO MOMENTO da medição (a linha diz "emitido por Master", Rec);
+// se o módulo já não é o Master atual, é o último valor histórico, com idade.
+function txCell(nid, curM, tx, sa){
+  if(!tx) return `<td class="n">${NA}</td><td class="n">${NA}</td>`;
+  const hist = nid!==curM;
+  const txt = hz(tx.hz)+(hist?` <span class="muted">último valor enquanto Master (linha [TDOA:TX] de ${hx(tx.emitter)})</span>`:` · ${hx(tx.emitter)} (Master atual)`)+ageSpan(tx.epoch);
+  const sat = sa?(sa.hz.toFixed(0)+" /s"+(hist?` <span class="muted">histórico, enquanto Master</span>`:"")+ageSpan(sa.epoch)):NA;
+  return `<td class="n ${hist?"muted":""}">${txt}</td><td class="n ${hist?"muted":""}" title="${sa?"Δseq/ΔTL entre "+sa.n_lines+" linhas TX do mesmo Master, "+sa.span_s.toFixed(2)+" s":""}">${sat}</td>`;
+}
+function renderArea2(d, mon, curM){
+  const span = mon.window.span_s;
+  $("winNote").innerHTML = `Janela do backend: <b>${span.toFixed(1)} s</b> · ${fmtInt(mon.window.n_messages)} mensagens no buffer · amostrado a cada pedido. Pode abranger várias rotações do Master.`;
+  const r = (c,k)=>((c[k]||0)/span);
+  let rows = `<tr><th>Módulo</th><th>Total /s</th><th>RX 7B /s</th><th>RX ASCII /s</th><th>TX anúncios /s</th><th>TWR /s</th><th>Sync+raw /s</th><th>Role</th>
+    <th>Última seq 7B (raw)</th><th>Δseq =1 / &gt;1 / ≤0 (informativo)</th><th>Anomalias seq (backend)</th><th>Último TL / TG (ASCII) ${otag("rx")}</th><th>ASCII implausíveis ${otag("calc")}</th>
+    <th>TX Master (fw) ${otag("rx")}</th><th>Avanço seq Master ${otag("calc")}</th><th>RX (fw) ${otag("rx")}</th><th>RX 16B host (2 s) ${otag("calc")}</th>
+    <th title="(n−1)/span das chegadas ao host de atualizações TDoA, 3 s — não é frequência RF">Atualizações observadas no host (f_uart_observed_hz) ${otag("calc")}</th></tr>`;
+  for(const nid of NODE_IDS){
+    const n = mon.nodes[nid]; const node=(d.nodes||{})[nid]||{}; if(!n) continue;
+    const c=n.counts||{}; const tot=Object.values(c).reduce((a,b)=>a+b,0);
+    const sh=n.seq_delta_hist; const shTot=sh.eq1+sh.gt1+sh.le0;
+    const pct=v=>shTot?(100*v/shTot).toFixed(0)+"%":"—";
+    const ts=n.ascii_ts.length?n.ascii_ts[n.ascii_ts.length-1]:null;
+    const lb=n.last_rx_bin7;
+    const R=n.rates||{}; const tx=R.tx_master_fw, sa=R.master_seq_advance, rf=R.rx_fw, r16=R.rx16_host;
+    rows += `<tr><td class="l" style="color:${NODE_COLOR[nid]}">0x${nid}${nid===curM?" <span class='state master'>M</span>":""}</td>
+      <td class="n">${(tot/span).toFixed(0)}</td><td class="n">${r(c,"rx_bin7").toFixed(0)}</td><td class="n">${r(c,"rx_ascii").toFixed(2)}</td>
+      <td class="n">${r(c,"tx_notice").toFixed(2)}</td><td class="n">${(r(c,"twr_ascii")+r(c,"twr_bin7")).toFixed(2)}</td><td class="n">${(r(c,"sync")+r(c,"raw")).toFixed(2)}</td>
+      <td class="n">${c.swarm_role||0}</td>
+      <td class="n">${lb?fmtInt(lb.seq)+" ("+fmtInt(lb.seq_raw)+")":NA}</td>
+      <td class="n muted">${shTot?pct(sh.eq1)+" / "+pct(sh.gt1)+" / "+pct(sh.le0):NA}</td>
+      <td class="n ${n.seq_anomaly?'warnc':''}">${n.seq_anomaly}</td>
+      <td class="n ${ts&&!ts.plausible?'bad':''}">${ts?(ts.t_local_us/1e6).toFixed(3)+" / "+(ts.t_global_us/1e6).toFixed(3)+" s"+(ts.plausible?"":" ⚠ implausível")+ageSpan(ts.epoch):NA}</td>
+      <td class="n ${n.ascii_ts_implausible?'bad':''}">${n.ascii_ts_implausible??0} / ${(n.ascii_ts||[]).length}</td>
+      ${txCell(nid, curM, tx, sa)}
+      <td class="n">${rf?hz(rf.hz)+" · de "+hx(rf.src)+ageSpan(rf.epoch):NA}</td>
+      <td class="n">${r16&&r16.hz!=null?r16.hz.toFixed(0)+" /s":`<span class="na">${r16&&!r16.full_window?"janela incompleta":"—"}</span>`}</td>
+      <td class="n muted">${node.f_uart_observed_hz!=null?node.f_uart_observed_hz.toFixed(1)+" /s":"—"}</td></tr>`;
+  }
+  $("tblComm").innerHTML = rows;
+  // 3.1: f_rf_event_hz fora da tabela principal (semântica mista), em secção recolhida própria
+  let mx = `<tr><th>Módulo</th><th>f_rf_event_hz (backend)</th><th>Papel atual ${otag("inf")}</th><th>Fonte possível (não identificada pelo backend)</th></tr>`;
+  for(const nid of NODE_IDS){ const node=(d.nodes||{})[nid]||{};
+    mx += `<tr><td class="l" style="color:${NODE_COLOR[nid]}">0x${nid}</td><td class="n">${node.f_rf_event_hz!=null?node.f_rf_event_hz.toFixed(1)+" Hz":NA}</td>
+      <td>${nid===curM?"Master":"Slave"}</td><td class="muted wrap">${nid===curM?"provavelmente \"Taxa RF\" de TX (linha [TDOA:TX])":"\"Freq RF\" de RX, avanço de seq ou chegadas ao host"} — não comparável entre módulos</td></tr>`; }
+  $("tblMixed").innerHTML = mx;
+
+  const marks = transList().map(t=>t.t);
+  $("chartsComm").innerHTML =
+    scatter(NODE_IDS.map(nid=>({label:"0x"+nid,color:NODE_COLOR[nid],pts:(H.nodes[nid]?H.nodes[nid].rates:[]).map(x=>[x[0],x[3]])})),
+      {title:"Evolução do ciclo de comunicação — total msg/s por módulo", sub:"Calc: contagem na janela do backend ÷ janela, uma amostra por pedido · tracejado = transição de Master (Rec)", unit:"", markers:marks}) +
+    scatter(NODE_IDS.map(nid=>({label:"0x"+nid,color:NODE_COLOR[nid],pts:(H.nodes[nid]?H.nodes[nid].rates:[]).map(x=>[x[0],x[1]])})),
+      {title:"RX de beacons (7B) por módulo /s", sub:"Calc: frames RX 7B na janela ÷ janela · um Slave recebe beacons do Master e dos outros Slaves", unit:"", markers:marks});
+
+  // Transições
+  const tl = transList(); const nowS=SRV.now||0;
+  const recent = tl.filter(t=>t.t>=nowS-300);
+  let intervals=[]; for(let i=1;i<tl.length;i++) intervals.push(tl[i].t-tl[i-1].t);
+  const mean = intervals.length ? intervals.reduce((a,b)=>a+b,0)/intervals.length : null;
+  const mr = mon.master_rotation||{};
+  let rounds = tl.filter(t=>t.round!=null).map(t=>t.round); let roundGaps=0; for(let i=1;i<rounds.length;i++){ if(rounds[i]-rounds[i-1]>1) roundGaps++; }
+  $("rotChips").innerHTML =
+    `<span class="chip">Transições recebidas desde a abertura ${otag("rx")}: <b>${tl.length}</b></span>`+
+    `<span class="chip">Últimos 5 min: <b>${recent.length}</b></span>`+
+    `<span class="chip">Intervalo médio ${otag("calc")}: <b>${mean!=null?mean.toFixed(2)+" s":"—"}</b></span>`+
+    `<span class="chip">Mudanças vistas no <code>master_rotation</code> (amostrado) ${otag("inf")}: <b>${H.rotSampled}</b></span>`+
+    `<span class="chip">Rondas saltadas entre anúncios recebidos: <b>${roundGaps}</b></span>`+
+    `<span class="chip">Master atual (backend): <b>${hx(mr.current_master_id)}</b></span>`;
+  let rr = `<tr><th>Hora (servidor)</th><th>Cedeu</th><th>Assumiu</th><th>Próximo anunciado</th><th>Epoch</th><th>Ronda</th><th>Δt desde a anterior ${otag("calc")}</th></tr>`;
+  const last = tl.slice(-25).reverse();
+  if(!last.length) rr += `<tr><td colspan="7" class="na">Sem anúncios [SWARM:ROLE] recebidos desde a abertura da página</td></tr>`;
+  last.forEach(t=>{ const i=tl.indexOf(t); const dtp = i>0 ? (t.t-tl[i-1].t).toFixed(2)+" s" : "—";
+    rr += `<tr><td class="n">${hhmmss(t.t)}</td><td>${t.ceded?hx(t.ceded):NA}</td><td><b>${t.assumed?hx(t.assumed):NA}</b></td><td>${t.next?hx(t.next):NA}</td>
+      <td class="n">${t.epoch??"—"}</td><td class="n">${t.round??"—"}</td><td class="n">${dtp}</td></tr>`; });
+  $("tblRot").innerHTML = rr;
+
+  // Observações (factos, sem atribuição de causa)
+  const obs=[];
+  for(const nid of NODE_IDS){
+    const n=mon.nodes[nid], node=(d.nodes||{})[nid]; if(!n||!node) continue;
+    if(!node.is_online){ obs.push(`0x${nid}: sem dados há ${node.dt_sec??"?"} s (ausência de mensagens, não implica falha do módulo).`); continue; }
+    const rx=(n.counts.rx_bin7||0);
+    if(rx===0 && nid!==curM) obs.push(`0x${nid}: sem RX 7B na janela de ${span.toFixed(1)} s.`);
+    const tot=n.rx_bin7_valid+n.rx_bin7_invalid;
+    if(tot>0 && n.rx_bin7_invalid/tot>0.5) obs.push(`0x${nid}: ${(100*n.rx_bin7_invalid/tot).toFixed(0)}% dos RX 7B inválidos (${esc(Object.entries(n.rx_bin7_invalid_status).map(([k,v])=>k+"="+v).join(", "))}) — SYNC_INVALID = flag sync 0; DIST_REJECTED = sync 1 com distância rejeitada (o 7B não diz se por janela ou idade da sync).`);
+    if(n.seq_anomaly>0) obs.push(`0x${nid}: ${n.seq_anomaly} anomalias de sequência (classificação do backend; seq por transmissor e decimada — não é perda).`);
+  }
+  if(H.rotSampled < tl.length) obs.push(`O <code>master_rotation</code> do backend é amostrado a cada pedido e registou ${H.rotSampled} mudanças contra ${tl.length} anúncios recebidos: transições mais rápidas do que o intervalo de pedido não ficam no snapshot (a evidência [SWARM:ROLE] é completa).`);
+  if(roundGaps>0) obs.push(`${roundGaps} saltos de ronda entre anúncios consecutivos recebidos (podem ser anúncios fora da janela do buffer ou rondas sem anúncio — não determinado).`);
+  $("obsComm").innerHTML = obs.length ? obs.map(o=>`<li>${o}</li>`).join("") : `<li>Sem observações na janela atual.</li>`;
+}
+
+// ---------- ÁREA 3 — Sincronização ----------
+const OFF_STATE_SHORT = { measured:"offset medido", tg_eq_tl_no_sync:"TG = TL (sem sync)", master_reference:"referência (Master)" };
+function renderArea3(d, mon, curM){
+  const now=SRV.now||0, since=now-HIST_S;
+  // P1: início do reinado atual = último anúncio [SWARM:ROLE] recebido em que o Master atual assumiu
+  const tl=transList(); const lastAss=[...tl].reverse().find(t=>t.assumed);
+  const reignT0 = (lastAss && lastAss.assumed===curM) ? lastAss.t : null;
+  let rows = `<tr><th>Módulo</th><th>Sincronização (16B RX) ${otag("calc")}</th><th>Estado do offset (último 16B) ${otag("calc")}</th>
+    <th>Offset no reinado atual: mediana (N ≥ ${OFFSET_REIGN_NMIN}) ${otag("calc")}</th><th>Amostras usadas: intervalo · idade da mais recente</th>
+    <th>Último offset medido (referência) ${otag("calc")}</th><th>Amostras 16B (${HIST_S} s): medidas · TG=TL · ref. Master</th>
+    <th>Último offset ASCII plausível ${otag("calc")}</th><th>Estado do relógio (fw) ${otag("rx")}</th><th>Última sync OK ${otag("rx")}</th><th>Syncs OK na janela</th>
+    <th>Drift ${otag("rx")}</th><th>Origem / ref.</th><th>Intervalo entre drifts ${otag("calc")}</th><th>Ronda de sync (como Master) ${otag("rx")}</th></tr>`;
+  for(const nid of NODE_IDS){
+    const n=mon.nodes[nid]; if(!n) continue; const h=NH(nid);
+    const isM = nid===curM; const tel=n.telemetry;
+    const syncTxt = isM ? `<span style="color:var(--accent2)">MASTER${LEADER.suffix} — referência temporal</span>`
+      : (!tel||tel.state==="NO_INFO") ? `<span class="na">sem informação</span>`
+      : `<span class="${L.TELEMETRY_LABEL[tel.state].cls}">${esc(L.TELEMETRY_LABEL[tel.state].txt)}</span><span class="age">16B há ${ageS(tel.last_16b_age_s)}${tel.last_sync1_age_s!=null?" · último ✓ há "+ageS(tel.last_sync1_age_s):""}</span>`;
+    const S = L.offsetSummary(h.m16, since);                 // MESMA série do gráfico (F3)
+    const lastSt = S.last ? `<span class="${S.last.offset_state==="measured"?"okc":S.last.offset_state==="tg_eq_tl_no_sync"?"warnc":"muted"}">${OFF_STATE_SHORT[S.last.offset_state]||S.last.offset_state}</span>${ageSpan(S.last.epoch)}` : NA;
+    let curCell, rngCell, lastCell;
+    if(isM){
+      curCell = `<span style="color:var(--accent2)">MASTER${LEADER.suffix} — referência temporal (sem offset aplicado)</span>`;
+      rngCell = NA;
+      const ls = L.lastOffsetAsSlave(h.m16, nid);
+      lastCell = ls ? `<span class="muted">Último offset enquanto Slave: ${ls.offset_ms.toFixed(3)} ms (ref. ${hx(ls.reign_master)})</span>${ageSpan(ls.epoch)}` : `<span class="na">sem offset enquanto Slave em ${HIST_S} s</span>`;
+    } else {
+      const C = curM ? L.currentReignOffset(h.m16, curM, reignT0, OFFSET_REIGN_NMIN, now, H.breaks.length?H.breaks[H.breaks.length-1]:null) : null;
+      if(!C) { curCell = `<span class="na">Master atual desconhecido</span>`; rngCell = NA; }
+      else {
+        const refTxt = `ref. ${hx(C.master)}${C.source==="inf"?" <span class='otag inf'>Inf</span>":""}`;
+        curCell = C.insufficient ? `<span class="na">amostras insuficientes (N=${C.n} &lt; ${C.nMin})</span> · ${refTxt}`
+                                 : `${C.median.toFixed(3)} ms (N=${C.n}) · ${refTxt}`;
+        rngCell = C.n ? `${hhmmss(C.t0)}–${hhmmss(C.t1)} (${(C.t1-C.t0).toFixed(1)} s) · há ${ageS(C.newestAgeS)}` : NA;
+      }
+      const lm = S.lastMeasured;
+      lastCell = lm ? `${lm.offset_ms.toFixed(3)} ms (ref. ${hx(lm.reign_master)}${lm.reign_master!==curM?", reinado anterior":""})${ageSpan(lm.epoch)}` : `<span class="na">sem offset medido em ${HIST_S} s</span>`;
+    }
+    const asc = [...h.off].reverse().find(x=>x[3]===true);
+    const cs=n.clock_state; const so=n.sync_ok_lines.length?n.sync_ok_lines[n.sync_ok_lines.length-1]:null;
+    const dr=h.drift.length?h.drift[h.drift.length-1]:null;
+    let ivl=null; if(h.drift.length>=2){ const ts=h.drift.map(x=>x[0]); ivl=(ts[ts.length-1]-ts[0])/(ts.length-1); }
+    const kindTxt = dr ? ({rx_ascii:"linha [TDOA:RX]",twr_sync:"linha [SYNC:TWR] OK",alpha:"bloco 'Deriva (Alpha)'"}[dr[2]]||dr[2]) + (dr[3]?" · ref. "+hx(dr[3]):"") : "";
+    rows += `<tr><td class="l" style="color:${NODE_COLOR[nid]}">0x${nid}${isM?" <span class='state master'>M</span>":""}</td>
+      <td>${syncTxt}</td><td>${isM?(S.last?`<span class="muted">último 16B RX ${S.last.reign_master!==nid?"(enquanto Slave)":""}</span>${ageSpan(S.last.epoch)}`:NA):lastSt}</td>
+      <td class="n">${curCell}</td><td class="n">${rngCell}</td><td class="n">${lastCell}</td>
+      <td class="n">${S.n?`${S.counts.measured} · ${S.counts.tg_eq_tl_no_sync} · ${S.counts.master_reference}`:NA}</td>
+      <td class="n">${isM?`<span class="muted">Master: TG = TL por definição (não é offset)</span>`:asc?asc[1].toFixed(3)+" ms"+(asc[8]==="ok"?" · ✓16B":asc[8]==="no_16b_reference"?" · sem 16B":"")+ageSpan(asc[0]):NA}</td>
+      <td>${cs?esc(cs.text)+ageSpan(cs.epoch):NA}</td>
+      <td>${so?"Master "+hx(so.master)+ageSpan(so.epoch):NA}</td>
+      <td class="n">${n.sync_ok_lines.length}</td>
+      <td class="n">${dr?(dr[1]>=0?"+":"")+dr[1].toFixed(3)+" ppm"+ageSpan(dr[0]):NA}</td>
+      <td class="muted">${kindTxt||"—"}</td>
+      <td class="n">${ivl!=null?ivl.toFixed(2)+" s":NA}</td>
+      <td class="n">${n.sync_round_last?"#"+fmtInt(n.sync_round_last.round)+ageSpan(n.sync_round_last.epoch):NA}</td></tr>`;
+  }
+  $("tblSync").innerHTML = rows;
+
+  const marks = transList().map(t=>t.t);
+  const excl = NODE_IDS.map(nid=>L.offsetSummary(NH(nid).m16,since).counts.tg_eq_tl_no_sync).reduce((a,b)=>a+b,0);
+  $("chartsSync").innerHTML =
+    scatter(NODE_IDS.map(nid=>({label:"0x"+nid,color:NODE_COLOR[nid],pts:L.offsetSummary(NH(nid).m16,since).chartPts})),
+      {title:"Offset TG−TL medido por módulo (ms) — frames 16B", sub:`Calc: signed32(TG−TL) de frames 16B com checksum, só Slaves com sync válida · ${excl} amostras "TG = TL (sem sync)" excluídas (não são offset 0) · pontos sem ligação: referências de Masters diferentes nunca são unidas · tracejado = transição de Master (Rec) · a mediana "atual" usa só o reinado atual`, unit:"", markers:marks}) +
+    scatter(NODE_IDS.map(nid=>({label:"0x"+nid,color:NODE_COLOR[nid],pts:(H.nodes[nid]?H.nodes[nid].drift:[]).map(x=>[x[0],x[1]])})),
+      {title:"Clock drift por módulo (ppm)", sub:"Rec de linhas ASCII throttled (sem valor por frame) · relativo ao Master com que sincronizou", unit:"", markers:marks});
+
+  // F5 — por reinado (Master anunciado em [SWARM:ROLE] recebido)
+  const reigns = L.reignIntervals(transList(), since, now, H.breaks).slice(-8).reverse();
+  let rg = `<tr><th>Reinado (Master) ${otag("rx")}</th><th>Início</th><th>Duração ${otag("calc")}</th>${NODE_IDS.map(nid=>`<th style="color:${NODE_COLOR[nid]}">0x${nid}: offset med · drift med</th>`).join("")}</tr>`;
+  for(const r of reigns){
+    const cells = NODE_IDS.map(nid=>{
+      const h=NH(nid); const st=L.reignStats(r, h.m16, h.drift, nid);
+      if(!st) return `<td class="na">reinado desconhecido — sem estatística</td>`;
+      if(st.isMaster) return `<td class="muted">Master (referência)</td>`;
+      const mo=st.offMedian, md=st.driftMedian;
+      return `<td class="n">${mo!=null?mo.toFixed(1)+" ms ("+st.nOff+")":"<span class='na'>—</span>"}${st.noSync?` <span class="warnc" title="frames TG=TL sem sync neste reinado">+${st.noSync} TG=TL</span>`:""} · ${md!=null?(md>=0?"+":"")+md.toFixed(2)+" ppm ("+st.nDrift+")":"<span class='na'>—</span>"}</td>`;
+    }).join("");
+    rg += `<tr><td class="l">${r.master?hx(r.master):`<span class="na">desconhecido (sem anúncio recebido que o delimite)</span>`}</td><td class="n">${hhmmss(r.t0)}</td>
+      <td class="n">${(r.t1-r.t0).toFixed(2)} s${r.open?" (em curso)":""}</td>${cells}</tr>`;
+  }
+  $("tblReign").innerHTML = rg;
+
+  // F1 — timestamps ASCII implausíveis (mantidos e explicados)
+  const rej=[]; for(const nid of NODE_IDS){ for(const x of NH(nid).off){ if(x[3]===false) rej.push([nid,x]); } }
+  rej.sort((a,b)=>b[1][0]-a[1][0]);
+  let ar = `<tr><th>Hora (servidor)</th><th>Módulo</th><th>TL ${otag("rx")}</th><th>TG ${otag("rx")}</th><th>TG−TL</th><th>Verificações falhadas ${otag("calc")}</th><th>Início da linha recebida</th></tr>`;
+  if(!rej.length) ar += `<tr><td colspan="7" class="na">Nenhum timestamp ASCII implausível nos últimos ${HIST_S} s</td></tr>`;
+  rej.slice(0,25).forEach(([nid,x])=>{ ar += `<tr><td class="n">${hhmmss(x[0])}</td><td style="color:${NODE_COLOR[nid]}">0x${nid}</td>
+    <td class="n">${(x[5]/1e6).toFixed(6)} s</td><td class="n">${(x[6]/1e6).toFixed(6)} s</td><td class="n bad">${x[1].toFixed(1)} ms</td>
+    <td class="wrap">${x[4].map(c=>esc(L.ASCII_CHECK_LABEL[c]||c)).join("; ")}</td><td class="muted"><code>${esc(x[7])}</code></td></tr>`; });
+  $("tblAsciiRej").innerHTML = ar;
+
+  // F4 — β em secção própria
+  let br = `<tr><th>Módulo</th><th>Último β ${otag("rx")}</th><th>ticks DW3000 ${otag("rx")}</th><th>Linhas β (${HIST_S} s)</th><th>Domínio</th></tr>`;
+  for(const nid of NODE_IDS){ const h=NH(nid); const be=h.beta.length?h.beta[h.beta.length-1]:null;
+    br += `<tr><td class="l" style="color:${NODE_COLOR[nid]}">0x${nid}</td><td class="n">${be?be[1].toFixed(3)+" ms"+ageSpan(be[0]):NA}</td>
+      <td class="n">${be&&be[2]!=null?fmtInt(be[2]):NA}</td><td class="n">${h.beta.length}</td><td class="muted">contadores DW3000 de 40 bits (wrap ~17,2 s)</td></tr>`; }
+  $("tblBeta").innerHTML = br;
+  $("chartsBeta").innerHTML = scatter(NODE_IDS.map(nid=>({label:"0x"+nid,color:NODE_COLOR[nid],pts:(H.nodes[nid]?H.nodes[nid].beta:[]).map(x=>[x[0],x[1]])})),
+      {title:"β do modelo de relógio (ms) — domínio DW3000", sub:"Rec: linha 'Offset (Beta)' · offset entre contadores DW3000 de 40 bits; NÃO comparável com o offset TG−TL", unit:"", markers:marks});
+
+  let sr = `<tr><th>Módulo</th><th>Últimos 120 s (1 célula/s, frames 16B reais)</th><th>% frames ✓ (${HIST_S} s)</th><th>"A aguardar calibração" recebidas</th></tr>`;
+  for(const nid of NODE_IDS){
+    const h=NH(nid); const cells=L.syncStrip(h.m16, now-120, now).map(c=>`<span class="${c.v===1?"s1":c.v===0?"s0":c.v===0.5?"smix":"sm"}" title="${hhmmss(c.t)} · ✓${c.ok} ✗${c.ko}"></span>`).join("");
+    const okN=h.m16.filter(s=>s.sync_ok).length;
+    sr += `<tr><td class="l" style="color:${NODE_COLOR[nid]}">0x${nid}</td><td><div class="strip">${cells}</div></td>
+      <td class="n">${h.m16.length?(100*okN/h.m16.length).toFixed(0)+"% de "+h.m16.length:NA}</td><td class="n">${h.awaitCount}</td></tr>`;
+  }
+  $("tblStrip").innerHTML = sr;
+
+  // P6: eventos inferidos mostram o INTERVALO [última observação antes → primeira observação depois];
+  // o instante da transição não é conhecido. Linhas recebidas do firmware mostram a hora de chegada ao host.
+  const hms3 = t => { const d=new Date(t*1000); return d.toLocaleTimeString("pt-PT")+"."+String(d.getMilliseconds()).padStart(3,"0"); };
+  let er = `<tr><th>Quando</th><th>Incerteza (Δ)</th><th>Módulo</th><th>Evento</th><th>Contexto ${otag("inf")}</th><th>Origem</th></tr>`;
+  const evs = [...H.syncEv].sort((a,b)=>a.t-b.t).slice(-25).reverse();
+  if(!evs.length) er += `<tr><td colspan="6" class="na">Sem eventos de sincronização desde a abertura da página</td></tr>`;
+  evs.forEach(e=>{
+    if(e.ev){ const v=L.eventView(e.ev, tl);
+      er += `<tr><td class="n">entre ${hms3(v.t_before)} e ${hms3(v.t_after)}</td><td class="n ${v.interval_s>((mon.meta&&mon.meta.telemetry_fresh_s)||0.25)?"warnc":v.belowRes?"muted":""}">${esc(v.intervalTxt)}</td>
+        <td style="color:${NODE_COLOR[e.nid]}">0x${e.nid}</td><td class="wrap">${esc(v.txt)}</td><td class="muted wrap">${v.context?esc(v.context):"—"}</td><td>${otag("inf")} inferido (frames 16B)</td></tr>`;
+    } else {
+      er += `<tr><td class="n">${hms3(e.t)} (chegada ao host)</td><td class="n muted">—</td><td style="color:${NODE_COLOR[e.nid]}">0x${e.nid}</td><td class="wrap">${esc(e.txt)}</td><td class="muted">—</td><td>${otag(e.kind==="rec"?"rx":"inf")}${e.kind==="rec"?" recebido":""}</td></tr>`;
+    }
+  });
+  $("tblSyncEv").innerHTML = er;
+}
+
+// ---------- ÁREA 4 — Ranging TDoA ----------
+function renderArea4(d, mon, curM){
+  const span=mon.window.span_s, nodes=d.nodes||{}, mfs=d.mini_frames||{}; const opW=(mon.meta&&mon.meta.ranging_op_win_s)||1;
+  const counts={};
+  const M=mon.meta||{}; const pct=v=>v==null?"—":(100*v).toFixed(0)+" %";
+  let rows = `<tr><th>Módulo</th><th>Estado do ranging (últimos ${opW} s) ${otag("calc")}</th>
+    <th>Válidas / denominador = % ${otag("calc")}<br><span class="muted">denominador: frames 16B RX com sync_ok=1 na janela</span></th>
+    <th>Frames 16B RX em ${opW} s: total · sync=1 · sync=0 ${otag("calc")}</th><th>Última medição válida (idade) ${otag("calc")}</th><th>Sincronização: estado · último ✓ (idade) ${otag("calc")}</th>
+    <th>Medição (último 16B RX): sync / dist ${otag("rx")}</th><th>Histórico 7B (${span.toFixed(1)} s): OK · DIST_REJECTED · SYNC_INVALID ${otag("calc")}</th><th>% válidas (hist.)</th>
+    <th>RX (fw) ${otag("rx")}</th><th>PDR fw ${otag("rx")} · validade ${otag("calc")}</th>
+    <th>Últ. válida: distância 1-via (OWR) recebida ${otag("rx")}</th><th>Bruta (= recebida) ${otag("rx")}</th><th title="ref_dist_m do backend: última distância DS-TWR de sincronização do recetor. Não é uma compensação da medição TDoA.">Referência TWR do recetor (última sync) ${otag("calc")}</th><th>Emissor</th>
+    <th>7B válidas no histórico (mistura de emissores)</th></tr>`;
+  for(const nid of NODE_IDS){
+    const n=mon.nodes[nid]; const node=nodes[nid]; if(!n) continue; const h=NH(nid);
+    const tel=n.telemetry; const fresh=!!(tel&&tel.fresh);
+    const rn=n.ranging_now; const st=L.rangingLabel(rn, nid===curM, node?!!node.is_online:false); counts[st.txt]=(counts[st.txt]||0)+1;
+    const tot=n.rx_bin7_valid+n.rx_bin7_invalid; const is=n.rx_bin7_invalid_status||{};
+    const lastRx=n.rx_ascii.length?n.rx_ascii[n.rx_ascii.length-1]:null;
+    const rf=n.rates?n.rates.rx_fw:null; const pl=rf?L.pdrLabel(rf.pdr_check):null;
+    const lvs=n.rx_bin7_valid_samples.length?n.rx_bin7_valid_samples[n.rx_bin7_valid_samples.length-1]:null;
+    const b7=h.bin7.filter(x=>x[1]!=null).map(x=>x[1]);
+    rows += `<tr><td class="l" style="color:${NODE_COLOR[nid]}">0x${nid}</td><td><span class="state ${st.cls}">${st.txt}${nid===curM?LEADER.suffix:""}</span></td>
+      <td class="n">${rn&&rn.n_sync?`${rn.n_valid_sync} / ${rn.n_sync} = ${pct(rn.valid_frac)}`:`<span class="na">${rn&&rn.n?"sem frames com sync=1":"sem amostras"}</span>`}</td>
+      <td class="n">${rn?`${rn.n} · ${rn.n_sync} · ${rn.n-rn.n_sync}`:NA}</td>
+      <td class="n">${rn&&rn.last_valid_age_s!=null?"há "+ageS(rn.last_valid_age_s):`<span class="na">nenhuma observada</span>`}</td>
+      <td class="n">${nid===curM?`<span style="color:var(--accent2)">Master — referência</span>`:tel?`<span class="${L.TELEMETRY_LABEL[tel.state].cls}">${tel.state==="SYNC_CONFIRMED"?"confirmada":tel.state==="SYNC_INVALID"?"inválida":tel.state==="NO_INFO"?"sem informação":"desconhecida (sem telemetria recente)"}</span>${tel.last_sync1_age_s!=null?" · ✓ há "+ageS(tel.last_sync1_age_s):""}`:NA}</td>
+      <td class="n">${fresh?(tel.last_sync_ok?"✓":"✗")+" / "+(tel.last_dist_valid?"✓":"✗")+` <span class="age">há ${ageS(tel.last_16b_age_s)}</span>`:(tel&&tel.last_16b_age_s!=null?`<span class="na">último há ${ageS(tel.last_16b_age_s)} (não recente)</span>`:NA)}</td>
+      <td class="n">${tot?`${n.rx_bin7_valid} · ${is.DIST_REJECTED||0} · ${is.SYNC_INVALID||0}`:NA}</td>
+      <td class="n">${tot?(100*n.rx_bin7_valid/tot).toFixed(0)+"%":NA}</td>
+      <td class="n">${rf?hz(rf.hz)+ageSpan(rf.epoch):NA}</td>
+      <td class="n ${pl&&pl.state==="invalid"?"warnc":""}" title="${pl?esc(pl.txt):""}">${rf&&rf.pdr_pct!=null?rf.pdr_pct.toFixed(1)+"% · "+(pl.state==="valid"?"comparável":pl.state==="invalid"?"inválido":"indeterminado"):NA}</td>
+      <td class="n">${lvs?lvs.dist_m.toFixed(3)+" m"+ageSpan(lvs.epoch):NA}</td>
+      <td class="n">${lvs&&lvs.raw_dist_m!=null?lvs.raw_dist_m.toFixed(3)+" m":NA}</td>
+      <td class="n">${lvs?twrRefCell(lvs.twr_ref_m):NA}</td>
+      <td class="muted">não transmitido (7B)</td>
+      <td class="n muted">${b7.length?b7.length+" · "+Math.min(...b7).toFixed(2)+"–"+Math.max(...b7).toFixed(2)+" m":NA}</td></tr>`;
+  }
+  $("tblRange").innerHTML = rows;
+  const anyOk = (counts["MEDIÇÕES VÁLIDAS CONSISTENTES"]||0)>0;
+  $("rangeChips").innerHTML = (anyOk?"":`<span class="chip bad">Nenhum Slave com medições válidas consistentes no último ${opW} s</span>`) +
+    `<span class="chip">Critérios da aplicação (configuráveis, não do firmware): consistente ≥ ${pct(M.ranging_consistent_frac)} · rejeitadas &lt; ${pct(M.ranging_rejected_frac)} · degradado entre ambos · mínimo ${M.ranging_min_sync_frames} frames com sync · telemetria recente ≤ ${M.telemetry_fresh_s} s</span>` +
+    Object.entries(counts).map(([k,v])=>`<span class="chip">${k}: <b>${v}</b></span>`).join("");
+
+  // F7 — 4 estados dos flags 7B + motivo (backend)
+  let fr = `<tr><th>Módulo</th><th>sync=1 · dist=1</th><th>sync=1 · dist=0</th><th>sync=0 · dist=1</th><th>sync=0 · dist=0</th><th>Motivos de invalidação (backend) ${otag("calc")}</th></tr>`;
+  for(const nid of NODE_IDS){ const n=mon.nodes[nid]; if(!n) continue; const f=n.rx_bin7_flags||{};
+    const rs=Object.entries(n.rx_bin7_invalid_reason||{}).map(([k,v])=>esc({fw_sync_flag_0:"flag sync 0",fw_dist_flag_0:"flag dist 0 (fw rejeitou)",backend_window_gate:"gate [0,05; 30) m do backend"}[k]||k)+" "+v).join(", ");
+    fr += `<tr><td class="l" style="color:${NODE_COLOR[nid]}">0x${nid}</td><td class="n">${f["11"]??0}</td><td class="n">${f["10"]??0}</td><td class="n ${f["01"]?"bad":""}">${f["01"]??0}</td><td class="n">${f["00"]??0}</td><td class="muted">${rs||"—"}</td></tr>`; }
+  $("tblFlags").innerHTML = fr;
+
+  // F8/F9 — ligações com emissor comprovado (linhas RX ASCII)
+  const now=SRV.now||0; const all=[]; for(const nid of NODE_IDS) for(const x of NH(nid).rx) all.push(x);
+  const arr=L.linkStats(all, now-LINK_WIN_S);
+  $("linkNote").innerHTML = `Janela: <b>${LINK_WIN_S} s</b> · linhas <code>[TDOA:RX]</code> são emitidas no máximo 1× por intervalo de impressão do firmware, por isso N é baixo por desenho · desfechos recebidos no texto do firmware · μ e σ (populacional) só com amostras válidas da mesma ligação.`;
+  let lr = `<tr><th>Ligação emissor→recetor ${otag("rx")}</th><th>Origem</th><th>Linhas</th><th>Válidas</th><th>Fora de [0,05; 30) m ${otag("rx")}</th><th>Sync antiga ${otag("rx")}</th><th>A aguardar calibração ${otag("rx")}</th>
+    <th>ToF bruto das rejeitadas (mediana · negativas) ${otag("calc")}</th><th>Sinalização ${otag("calc")}</th><th>N válidas</th><th>μ ${otag("calc")}</th><th>σ ${otag("calc")}</th><th>Censura em 0,05 m (F9)</th>
+    <th>Últ. distância 1-via recebida</th><th>Bruta (= recebida)</th><th title="ref_dist_m do backend">Referência TWR do recetor</th><th>ToF 1-via (OWR) ${otag("rx")}</th><th>Drift ${otag("rx")}</th><th>Histórico (${LINK_WIN_S} s)</th></tr>`;
+  if(!arr.length) lr += `<tr><td colspan="19" class="na">Sem linhas RX com emissor recebido na janela</td></tr>`;
+  for(const K of arr){
+    const o=K.outcomes; const lt=K.valid.length?K.valid[K.valid.length-1][1]:null; const any=K.last?K.last[1]:null;
+    lr += `<tr><td class="l"><span style="color:${NODE_COLOR[K.src]||"inherit"}">${hx(K.src)}</span> → <span style="color:${NODE_COLOR[K.dst]}">${hx(K.dst)}</span></td>
+      <td class="muted">${K.leader===K.all?"LIDER":K.leader?"misto":"SLAVE"}</td>
+      <td class="n">${K.all}</td><td class="n">${o.valid}</td><td class="n ${o.rejected_window?"warnc":""}">${o.rejected_window}</td><td class="n">${o.rejected_sync_age}</td><td class="n">${o.awaiting_calibration}</td>
+      <td class="n">${K.rejTofMedian!=null?(K.rejTofMedian>=0?"+":"")+K.rejTofMedian.toFixed(3)+" ns · "+K.rejTofNeg+"/"+K.rejTof.length:NA}</td>
+      <td>${K.systematic?`<span class="state bad" title="todas as ${K.all} linhas da ligação na janela foram rejeitadas fora de [0,05; 30) m">rejeição sistemática</span>`:NA}</td>
+      <td class="n">${K.n}</td>
+      <td class="n">${K.mu!=null?K.mu.toFixed(3)+" m":NA}</td>
+      <td class="n">${K.sigma!=null?(K.sigma*1000).toFixed(1)+" mm":`<span class="na">${K.n<2?"insuficiente (N<2)":"—"}</span>`}</td>
+      <td class="${K.censored&&K.n?"warnc":"muted"}">${K.censored?(K.n?`${K.censored} abaixo de 0,05 m excluídas → μ enviesada para cima, σ subestimada`:`${K.censored} rejeitadas, sem válidas`):"sem censura observada"}</td>
+      <td class="n">${lt?lt.dist_m.toFixed(3)+" m"+ageSpan(K.valid[K.valid.length-1][0]):`<span class="na">${any&&any.outcome==="awaiting_calibration"?"a aguardar calibração":"—"}</span>`}</td>
+      <td class="n">${lt&&lt.raw_dist_m!=null?lt.raw_dist_m.toFixed(3)+" m":NA}</td>
+      <td class="n">${lt?twrRefCell(lt.twr_ref_m):NA}</td>
+      <td class="n">${lt&&lt.tof_ns!=null?lt.tof_ns.toFixed(3)+" ns":NA}</td>
+      <td class="n">${lt&&lt.drift_ppm!=null?(lt.drift_ppm>=0?"+":"")+lt.drift_ppm.toFixed(3)+" ppm":NA}</td>
+      <td>${spark(K.valid.map(v=>[v[0],v[1].dist_m]), NODE_COLOR[K.dst])}</td></tr>`;
+  }
+  $("tblLinks").innerHTML = lr;
+
+  const marks = transList().map(t=>t.t);
+  $("chartsRange").innerHTML =
+    scatter(NODE_IDS.map(nid=>({label:"0x"+nid,color:NODE_COLOR[nid],pts:(H.nodes[nid]?H.nodes[nid].rates:[]).map(x=>[x[0],x[2]])})),
+      {title:"Medições válidas (7B) por recetor /s — histórico", sub:"Calc: frames 7B OK na janela do backend ÷ janela, uma amostra por pedido · tracejado = transição de Master", markers:marks}) +
+    scatter(NODE_IDS.map(nid=>({label:"recetor 0x"+nid,color:NODE_COLOR[nid],pts:(H.nodes[nid]?H.nodes[nid].rx:[]).filter(x=>x[1].valid&&x[1].dist_m!=null).map(x=>[x[0],x[1].dist_m])})),
+      {title:"Distâncias 1-via (OWR) recebidas com emissor comprovado (m)", sub:"Rec: linhas [TDOA:RX] válidas (cor = recetor; ver tabela para a ligação) · sem ligação entre pontos · só ≥ 0,05 m (censura) · eixo: mín./máx. reais dos dados", markers:marks, floor:L.TDOA_MIN_M});
+}
+
+// ---------- DIAGNÓSTICO UART (preservado integralmente) ----------
+function portCard(com, portHealth, connected){
+  const a = (portHealth && portHealth.acquisition) ? portHealth.acquisition : null;
+  const csum = portHealth ? portHealth.csum_resync : null;
+  const resync = portHealth ? portHealth.resync_bytes : null;
+  const lossBorder = (a && (a.queue_overflows>0)) || (csum>0) || (a && a.read_errors>0);
+  const hint = NODE_HINT[com] ? (NODE_HINT[com]+" · ") : "";
+  const rxbuf = a ? (a.rx_buffer_applied ? kib(a.rx_buffer_applied) : (a.rx_buffer_applied===null ? "não suportado" : "—")) : null;
+  const rxbufNa = a ? (a.rx_buffer_applied===null) : true;
+  let rows="";
+  if(!a){ rows=`<tr><td class="k" colspan="2" style="text-align:center;color:var(--na)">Sem métricas de aquisição (não inicializada)</td></tr>`; }
+  else {
+    const ov=a.queue_overflows||0, ovb=a.queue_overflow_bytes||0, re=a.read_errors||0;
+    rows=
+      `<tr class="grp"><td colspan="2">Fluxo de bytes</td></tr>`+
+      `<tr><td class="k">Recebidos (UART)</td>${cell(fmtInt(a.bytes_received))}</tr>`+
+      `<tr><td class="k">Enfileirados</td>${cell(fmtInt(a.bytes_enqueued))}</tr>`+
+      `<tr><td class="k">Processados</td>${cell(fmtInt(a.bytes_processed))}</tr>`+
+      `<tr class="grp"><td colspan="2">Fila de processamento</td></tr>`+
+      `<tr><td class="k">Ocupação atual</td>${naCell}</tr>`+
+      `<tr><td class="k">High-watermark (chunks)</td>${cell(fmtInt(a.queue_high_watermark))}</tr>`+
+      `<tr><td class="k">High-watermark (bytes)</td>${cell(kib(a.queue_high_watermark_bytes))}</tr>`+
+      `<tr><td class="k">Overflow — eventos</td>${cell(fmtInt(ov),{bad:ov>0,ok:ov===0})}</tr>`+
+      `<tr><td class="k">Overflow — bytes</td>${cell(fmtInt(ovb),{bad:ovb>0,ok:ovb===0})}</tr>`+
+      `<tr class="grp"><td colspan="2">Leitura / buffer do SO</td></tr>`+
+      `<tr><td class="k">in_waiting máx (bytes)</td>${cell(fmtInt(a.in_waiting_max))}</tr>`+
+      `<tr><td class="k">read_gap máx (ms)</td>${cell(a.read_gap_max_ms!=null?a.read_gap_max_ms.toFixed(2):null,{warn:(a.read_gap_max_ms||0)>20})}</tr>`+
+      `<tr><td class="k">read_gap &gt; limiar (nº)</td>${cell(fmtInt(a.read_gap_over_count),{warn:(a.read_gap_over_count||0)>0})}</tr>`+
+      `<tr><td class="k">Buffer RX do SO</td>${rxbufNa?`<td class='v na'>${rxbuf}</td>`:cell(rxbuf,{ok:true})}</tr>`+
+      `<tr class="grp"><td colspan="2">Integridade</td></tr>`+
+      `<tr><td class="k">Ressync checksum</td>${cell(fmtInt(csum),{bad:csum>0,ok:csum===0})}</tr>`+
+      `<tr><td class="k">Bytes descartados (ressync)</td>${cell(fmtInt(resync),{bad:resync>0,ok:resync===0})}</tr>`+
+      `<tr><td class="k">Erros de leitura</td>${cell(fmtInt(re),{bad:re>0,ok:re===0})}</tr>`;
+  }
+  return `<div class="card ${lossBorder?'loss':''}"><div class="chead">
+      <div><div class="port">${com}</div><div class="mod">${hint}aquisição</div></div>
+      <span class="state ${connected?'on':'off'}">${connected?'LIGADA':'desligada'}</span></div>
+    <table>${rows}</table></div>`;
+}
+function aggStat(lab,val,cls){ return `<div class="stat"><div class="lab">${lab}</div><div class="val ${cls||''}">${val===null?'<span style="color:var(--na);font-style:italic">—</span>':val}</div></div>`; }
+function renderDiag(d){
+  const h=d.acquisition_health||{}, connected=d.connected_ports||[];
+  $("connDot").className="dot "+(d.is_connected?"on":"off");
+  $("connState").textContent=d.is_connected?"Ligado":"Sem portas ligadas";
+  $("algoVer").textContent=d.algo_version||"—"; $("baud").textContent=d.baudrate||"—";
+  $("nPorts").textContent=connected.length+" / 6";
+  const verdict=h.verdict||"—"; $("verdict").textContent=verdict;
+  $("verdict").style.color=verdict==="pc"?"var(--bad)":verdict==="clean"?"var(--ok)":"var(--txt)";
+  $("lossLayer").textContent=h.loss_layer||"—";
+  $("lossLayer").style.color=(h.loss_layer&&h.loss_layer!=="none")?"var(--bad)":"var(--muted)";
+  $("updated").textContent=new Date().toLocaleTimeString("pt-PT");
+  $("agg").innerHTML=[
+    aggStat("Recebidos (total)",fmtInt(h.bytes_received_total)),
+    aggStat("Enfileirados (total)",fmtInt(h.bytes_enqueued_total)),
+    aggStat("Processados (total)",fmtInt(h.bytes_processed_total)),
+    aggStat("Overflow — eventos",fmtInt(h.queue_overflows_total),(h.queue_overflows_total>0)?"":"ok"),
+    aggStat("Overflow — bytes",fmtInt(h.queue_overflow_bytes_total)!=null?kib(h.queue_overflow_bytes_total):null,(h.queue_overflow_bytes_total>0)?"":"ok"),
+    aggStat("Ressync checksum",fmtInt(h.csum_resync_total)),
+    aggStat("Erros de leitura",fmtInt(h.read_errors_total)),
+    aggStat("in_waiting máx",fmtInt(h.in_waiting_max)),
+    aggStat("read_gap máx (ms)",h.read_gap_max_ms!=null?h.read_gap_max_ms.toFixed(2):null),
+    aggStat("Bytes íntegros?",h.bytes_ok===undefined?null:(h.bytes_ok?"sim":"não"))
+  ].join("");
+  const ports=h.ports||{}, all=Array.from(new Set(KNOWN_PORTS.concat(Object.keys(ports)).concat(connected)));
+  const grid=$("grid"), empty=$("emptyMsg");
+  if(all.length===0){ grid.innerHTML=""; empty.classList.remove("hidden"); empty.textContent="Nenhuma porta conhecida nem ligada."; }
+  else { empty.classList.add("hidden"); grid.innerHTML=all.map(c=>portCard(c,ports[c],connected.includes(c))).join(""); }
+}
+
+// ---------- modos + poll sequencial (nunca há pedidos sobrepostos) ----------
+function setMode(m){
+  mode=m;
+  $("tabMon").classList.toggle("active",m==="mon");
+  $("tabDiag").classList.toggle("active",m==="diag");
+  $("viewMonitor").classList.toggle("hidden",m!=="mon");
+  $("viewDiag").classList.toggle("hidden",m!=="diag");
+  $("title").textContent = m==="mon" ? "Monitorização UWB — Live" : "Diagnóstico UART — Live";
+  draw();
+}
+$("tabMon").onclick=()=>setMode("mon");
+$("tabDiag").onclick=()=>setMode("diag");
+
+function draw(){
+  if(!lastStatus) return;
+  if(mode==="diag"){ renderDiag(lastStatus); return; }
+  const curM = renderStatusBar(lastStatus, lastMon);
+  renderArea1(lastStatus, lastMon, curM);
+  if(lastMon){ renderArea2(lastStatus,lastMon,curM); renderArea3(lastStatus,lastMon,curM); renderArea4(lastStatus,lastMon,curM); }
+}
+
+async function getJSON(u){ const r=await fetch(u,{cache:"no-store"}); if(!r.ok) throw new Error(u+" → HTTP "+r.status); return r.json(); }
+async function tick(){
+  const t0=performance.now();
+  try{
+    const [st, mon] = await Promise.all([ getJSON("/api/live/status?since_id=999999999"), getJSON("/api/live/uwb_monitor") ]);
+    SRV.latency = performance.now()-t0;
+    ingest(mon);
+    lastStatus=st; lastMon=mon; $("err").style.display="none";
+  }catch(e){
+    $("err").style.display="block";
+    $("err").textContent="Falha a contactar o backend: "+e.message+". Último estado conhecido retido; sem dados fabricados.";
+  }
+  try{ draw(); }catch(e){ $("err").style.display="block"; $("err").textContent="Erro de apresentação: "+e.message; }
+}
+async function loop(){ const t0=performance.now(); await tick(); setTimeout(loop, Math.max(300, 1000-(performance.now()-t0))); }
+loop();
+</script>
+</body>
+</html>

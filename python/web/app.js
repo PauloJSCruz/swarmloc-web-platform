@@ -2766,6 +2766,7 @@ window.onLivePortSelectChange = onLivePortSelectChange;
 
 async function initLiveTelemetryView() {
     initLiveChart();
+    initLiveBaudSelector();
     renderLiveNodeCards(LiveState.nodes);
     renderLiveLinkChips();
     updateLivePortsDropdown();
@@ -2813,6 +2814,37 @@ async function updateLivePortsDropdown() {
     }
 }
 
+// Baud da UART: default configurável e persistente (sobrevive a refresh).
+// Preparado para o novo baud assim que o firmware passar a 921600 (ver pedido ao
+// agente de firmware: 1 frame 7B por evento TDoA @1491 Hz + UART a 921600).
+const LIVE_BAUD_STORAGE_KEY = 'swarmloc_live_baud';
+// Padrão oficial adotado pelo firmware (acordo técnico): 460800 baud + emissão 1:1 por
+// evento TDoA. O 921600 foi testado mas o J-Link OB (STM32F072) do COM14 saturava o buffer
+// USB CDC (>1M ressyncs); a 460800 o enxame inteiro valida limpo (22,6% da linha, 4,4x de
+// margem sobre os ~1491 Hz). O firmware/J-Link usam o mesmo baud.
+const LIVE_BAUD_DEFAULT = 460800;
+const LIVE_BAUD_ALLOWED = ['115200', '230400', '460800', '921600', '1000000'];
+
+function initLiveBaudSelector() {
+    const baudSelect = document.getElementById('live-baud-select');
+    if (!baudSelect) return;
+    let saved = null;
+    try { saved = localStorage.getItem(LIVE_BAUD_STORAGE_KEY); } catch (e) { saved = null; }
+    const initial = (saved && LIVE_BAUD_ALLOWED.includes(saved)) ? saved : String(LIVE_BAUD_DEFAULT);
+    baudSelect.value = initial;
+    // Guardar a escolha para servir de default na próxima sessão
+    if (!baudSelect._baudPersistBound) {
+        baudSelect.addEventListener('change', () => {
+            try { localStorage.setItem(LIVE_BAUD_STORAGE_KEY, baudSelect.value); } catch (e) {}
+            if (Number(baudSelect.value) !== LIVE_BAUD_DEFAULT && typeof showToast === 'function') {
+                showToast(`Baud ${baudSelect.value} selecionado — o firmware/J-Link têm de usar o MESMO baud.`);
+            }
+        });
+        baudSelect._baudPersistBound = true;
+    }
+}
+window.initLiveBaudSelector = initLiveBaudSelector;
+
 async function toggleLiveConnection() {
     const btn = document.getElementById('btn-live-toggle');
     const btnText = document.getElementById('btn-live-toggle-text');
@@ -2835,7 +2867,7 @@ async function toggleLiveConnection() {
             const res = await resp.json();
             if (res.status === 'success') {
                 LiveState.isConnected = true;
-                showToast(`Telemetria conectada a ${res.connected_ports ? res.connected_ports.join(', ') : 'porta(s)'}!`);
+                showToast(`Telemetria conectada a ${res.connected_ports ? res.connected_ports.join(', ') : 'porta(s)'} @ ${baud} baud`);
                 sendLiveCommand('l', 'all');
             } else {
                 showToast(`Falha ao conectar: ${res.message || 'Erro de comunicação'}`);
@@ -2948,6 +2980,18 @@ async function pollLiveStatus() {
         if (data.recording !== undefined) {
             updateLiveRecordingUI(data.recording);
         }
+        // Sincronizar estado da captura silenciosa da UART
+        if (data.raw_capture !== undefined) {
+            updateRawCaptureUI(data.raw_capture);
+        }
+        // Saúde da aquisição: perda de dados por porta (localização firmware/RF vs PC)
+        if (data.acquisition_health !== undefined) {
+            renderAcquisitionHealth(data.acquisition_health);
+        }
+        // Frame mínimo 0xA6: telemetria compacta (protocolo + TL/TG + seq + dist + nó)
+        if (data.mini_frames !== undefined) {
+            renderMiniFrames(data.mini_frames);
+        }
         if (data.radio_phy_freq_hz !== undefined && data.radio_phy_freq_hz !== null) {
             LiveState.radioPhyFreqHz = data.radio_phy_freq_hz;
         }
@@ -3007,6 +3051,13 @@ async function pollLiveStatus() {
         if (!window._lastSwarmDynRenderMs || (nowSwarmMs - window._lastSwarmDynRenderMs) >= 200) {
             window._lastSwarmDynRenderMs = nowSwarmMs;
             renderSwarmDynamicTable(data);
+        }
+        // Atualiza o gráfico de barras de distância 1D por par (~5 Hz, suficiente e leve)
+        if (window.LiveDistanceBars) {
+            if (!window._lastDistBarsMs || (nowSwarmMs - window._lastDistBarsMs) >= 200) {
+                window._lastDistBarsMs = nowSwarmMs;
+                window.LiveDistanceBars.update();
+            }
         }
     } catch (e) {
         console.error('[pollLiveStatus] Erro na atualizacao:', e);
@@ -3776,6 +3827,10 @@ function initLiveChart() {
         LiveState.unifiedChart.init();
         LiveState.chart = LiveState.unifiedChart.chart;
     }
+    // Gráfico Live simples de distâncias 1D por par de nós (invariante à rotação)
+    if (window.LiveDistanceBars) {
+        window.LiveDistanceBars.init("live-distance-bars-canvas", "live-dist-bars-count", "live-dist-bars-sub");
+    }
 }
 
 function rebuildLiveChartFromBuffer() {
@@ -4131,6 +4186,287 @@ function updateLiveRecordingUI(rec) {
     }
 }
 window.updateLiveRecordingUI = updateLiveRecordingUI;
+
+// =============================================================================
+// Captura Silenciosa da UART — gravação crua byte-a-byte (.swraw) para replay fiel
+// =============================================================================
+function fmtBytesHuman(n) {
+    n = Number(n) || 0;
+    if (n < 1024) return n + ' B';
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+    return (n / (1024 * 1024)).toFixed(2) + ' MB';
+}
+
+function updateRawCaptureUI(st) {
+    const btn = document.getElementById('btn-raw-capture-toggle');
+    const bar = document.getElementById('raw-capture-status-bar');
+    const chk = document.getElementById('raw-capture-only-chk');
+    if (!btn || !bar) return;
+    const isCap = Boolean(st && st.is_capturing);
+    window._rawCapturing = isCap;
+
+    if (isCap) {
+        btn.innerHTML = '⏹ Parar Captura';
+        btn.style.background = 'var(--rose, #f43f5e)';
+        btn.style.color = '#fff';
+        btn.style.borderColor = 'var(--rose, #f43f5e)';
+        bar.style.display = 'flex';
+        if (chk) chk.disabled = true;
+        const set = (id, v) => { const e = document.getElementById(id); if (e) e.textContent = v; };
+        set('raw-capture-dur', (st.duration_s || 0).toFixed(1) + ' s');
+        set('raw-capture-bytes', st.bytes_formatted || fmtBytesHuman(st.bytes));
+        set('raw-capture-chunks', (st.chunks || 0).toLocaleString('pt-PT'));
+        set('raw-capture-rate', fmtBytesHuman(st.byte_rate_s) + '/s');
+        set('raw-capture-mode-tag', st.capture_only ? '🔇 modo cru (só receber e guardar)' : '📡 em paralelo com a telemetria');
+        set('raw-capture-file', st.filename || '');
+    } else {
+        btn.innerHTML = '⏺ Iniciar Captura';
+        btn.style.background = '';
+        btn.style.color = '#fbbf24';
+        btn.style.borderColor = 'rgba(251, 191, 36, 0.5)';
+        bar.style.display = 'none';
+        if (chk) chk.disabled = false;
+    }
+}
+window.updateRawCaptureUI = updateRawCaptureUI;
+
+// ============================================================================
+// Saúde da Aquisição — perda de dados por porta e localização (firmware/RF vs PC)
+// ----------------------------------------------------------------------------
+// seq_gap_total = frames em falta por lacunas no nº de beacon (limite superior de perda,
+//                 inclui RF/PDR + firmware-TX + linha + PC).
+// csum_resync   = ressincronizações por checksum inválido num 0xA5 = bytes perdidos/
+//                 corrompidos no caminho UART/USB/driver → SINAL LIMPO de perda do lado PC.
+// queue_dropped = chunks descartados pela fila de captura → perda do lado PC (disco/fila).
+// Veredito: "pc" (PC não acompanha) · "upstream" (RF/firmware) · "clean" (sem perda).
+// ============================================================================
+function renderAcquisitionHealth(h) {
+    const tbody = document.getElementById('acq-health-tbody');
+    const badge = document.getElementById('acq-health-verdict');
+    const footer = document.getElementById('acq-health-footer');
+    if (!tbody || !badge) return;
+    if (!h || !h.ports) return;
+
+    const ports = Object.keys(h.ports).sort();
+    const fmtInt = (n) => (n || 0).toLocaleString('pt-PT');
+
+    if (ports.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="6" style="padding:8px 6px; color:#64748b; text-align:center;">A aguardar telemetria binária 7B…</td></tr>';
+    } else {
+        tbody.innerHTML = ports.map((p) => {
+            const s = h.ports[p] || {};
+            const pcLoss = Boolean(s.pc_side_loss);
+            const bytesOk = !pcLoss;
+            const vLabel = pcLoss ? 'Perda PC' : 'Íntegro';
+            const vColor = pcLoss ? '#f87171' : '#5eead4';
+            const vBg = pcLoss ? 'rgba(248,113,113,0.12)' : 'rgba(94,234,212,0.12)';
+            const nodeId = (window.LivePortNodeMap && window.LivePortNodeMap[p]) || '';
+            const portLabel = nodeId ? `${p} <span style="color:#64748b;">· ${nodeId}</span>` : p;
+            return `<tr style="text-align:right; border-bottom:1px solid rgba(255,255,255,0.04);">
+                <td style="text-align:left; padding:3px 6px; color:#e2e8f0; font-weight:600;">${portLabel}</td>
+                <td style="padding:3px 6px; color:#cbd5e1;">${fmtInt(s.frames)}</td>
+                <td style="padding:3px 6px; color:#cbd5e1;">${(s.frames_per_s || 0).toFixed(0)}</td>
+                <td style="padding:3px 6px; color:${pcLoss?'#f87171':'#64748b'}; font-weight:${pcLoss?'700':'400'};">${fmtInt(s.csum_resync)}</td>
+                <td style="padding:3px 6px; color:#64748b;">${(s.beacon_sampling_pct||0).toFixed(1)}%</td>
+                <td style="padding:3px 6px;"><span style="font-size:10px; font-weight:800; padding:1px 7px; border-radius:5px; color:${vColor}; background:${vBg};">${bytesOk?'✓ ':''}${vLabel}</span></td>
+            </tr>`;
+        }).join('');
+    }
+
+    // Veredito agregado — assenta só na integridade de bytes (sinal fiável de perda)
+    const verdict = h.verdict || 'clean';
+    let bLabel, bColor, bBg, bBorder;
+    if (verdict === 'pc') {
+        bLabel = '⚠ PERDA NO PC — buffer/fila não acompanha';
+        bColor = '#fca5a5'; bBg = 'rgba(248,113,113,0.12)'; bBorder = 'rgba(248,113,113,0.4)';
+    } else {
+        bLabel = '✓ Fluxo íntegro no PC — 0 bytes perdidos';
+        bColor = '#5eead4'; bBg = 'rgba(94,234,212,0.12)'; bBorder = 'rgba(94,234,212,0.35)';
+    }
+    badge.textContent = bLabel;
+    badge.style.color = bColor;
+    badge.style.background = bBg;
+    badge.style.borderColor = bBorder;
+
+    if (footer) {
+        footer.innerHTML = `Total: ${fmtInt(h.frames_total)} frames · <strong style="color:${h.pc_side_loss?'#f87171':'#5eead4'}">${fmtInt(h.csum_resync_total)} ressync checksum (PC)</strong> · ${fmtInt(h.queue_dropped)} chunks descartados na fila (PC). ` +
+            `A coluna <em>amostragem</em> (${(h.beacon_sampling_pct||0).toFixed(1)}%) é a esparsidade do contador global de beacon — <strong>informativo, NÃO é perda</strong> (o payload 7B não tem contador de frame por porta). Reinicia o histórico para zerar.`;
+    }
+}
+window.renderAcquisitionHealth = renderAcquisitionHealth;
+
+// ============================================================================
+// Frame mínimo 0xA6 — telemetria compacta 1:1 do hardware
+// protocolo (TWR/TDoA) · tempos medidos TL/TG (µs) · sequência · distância · ID do módulo
+// ============================================================================
+function renderMiniFrames(mf) {
+    const tbody = document.getElementById('mini-frame-tbody');
+    const badge = document.getElementById('mini-frame-badge');
+    const footer = document.getElementById('mini-frame-footer');
+    if (!tbody || !badge) return;
+    if (!mf) return;
+
+    const ports = Object.keys(mf).sort();
+    const now = Date.now() / 1000;
+    const fmtInt = (n) => (n == null ? '—' : Number(n).toLocaleString('pt-PT'));
+
+    if (ports.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="9" style="padding:8px 6px; color:#64748b; text-align:center;">A aguardar frames 0xA6 dos Slaves…</td></tr>';
+        badge.textContent = '— sem frames 0xA6 —';
+        badge.style.color = '#94a3b8'; badge.style.background = 'rgba(148,163,184,0.12)'; badge.style.borderColor = 'rgba(148,163,184,0.3)';
+        if (footer) footer.textContent = '';
+        return;
+    }
+
+    let totalCount = 0;
+    tbody.innerHTML = ports.map((p) => {
+        const s = mf[p] || {};
+        totalCount += (s.count || 0);
+        const age = (s.ts ? (now - s.ts) : null);
+        const stale = age != null && age > 3;
+        const dim = stale ? 'opacity:0.5;' : '';
+        const proto = s.protocol || '—';
+        const protoColor = proto === 'TWR' ? '#34d399' : '#c084fc';
+        const distTxt = (s.valid && s.dist_m != null) ? (s.dist_m.toFixed(3) + ' m')
+            : '<span style="color:#64748b;">inválida</span>';
+        const nodeTxt = s.node_id ? ('0x' + s.node_id) : '—';
+        const ageTxt = age == null ? '—' : (age < 1 ? 'agora' : age.toFixed(1) + ' s');
+        return `<tr style="text-align:right; border-bottom:1px solid rgba(255,255,255,0.04); ${dim}">
+            <td style="text-align:left; padding:3px 6px; color:#e2e8f0; font-weight:600;">${p}</td>
+            <td style="text-align:left; padding:3px 6px; color:#e2e8f0;">${nodeTxt}</td>
+            <td style="text-align:left; padding:3px 6px; color:${protoColor}; font-weight:700;">${proto}</td>
+            <td style="padding:3px 6px; color:#cbd5e1;">${fmtInt(s.seq)}</td>
+            <td style="padding:3px 6px; color:${(s.valid)?'#e2e8f0':'#64748b'}; font-weight:${(s.valid)?'700':'400'};">${distTxt}</td>
+            <td style="padding:3px 6px; color:#94a3b8;">${fmtInt(s.tl_us)}</td>
+            <td style="padding:3px 6px; color:#94a3b8;">${fmtInt(s.tg_us)}</td>
+            <td style="padding:3px 6px; color:#cbd5e1;">${fmtInt(s.count)}</td>
+            <td style="padding:3px 6px; color:${stale?'#f87171':'#64748b'};">${ageTxt}</td>
+        </tr>`;
+    }).join('');
+
+    const active = ports.filter(p => { const a = mf[p] && mf[p].ts ? (now - mf[p].ts) : 99; return a <= 3; }).length;
+    badge.textContent = `✓ ${active}/${ports.length} portas a emitir 0xA6`;
+    badge.style.color = '#c084fc'; badge.style.background = 'rgba(168,85,247,0.12)'; badge.style.borderColor = 'rgba(168,85,247,0.4)';
+    if (footer) {
+        footer.innerHTML = `Total ${fmtInt(totalCount)} frames 0xA6 · 16 bytes/frame · TL=tempo local, TG=tempo global (µs, wrap ~71,6 min). ` +
+            `Aditivo ao frame 7B (0xA5) — nada substituído. O Master (0x0001) não emite telemetria por design.`;
+    }
+}
+window.renderMiniFrames = renderMiniFrames;
+
+async function toggleRawUartCapture() {
+    const btn = document.getElementById('btn-raw-capture-toggle');
+    if (btn) btn.disabled = true;
+    try {
+        if (!window._rawCapturing) {
+            const captureOnly = !!(document.getElementById('raw-capture-only-chk') || {}).checked;
+            const resp = await fetch('/api/capture/start', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ capture_only: captureOnly })
+            });
+            const data = await resp.json();
+            if (data.status === 'capture_started') {
+                window._rawCapturing = true;
+                updateRawCaptureUI({ is_capturing: true, capture_only: captureOnly, filename: data.filename, bytes: 0, chunks: 0, duration_s: 0, byte_rate_s: 0 });
+                showToast(`🔴 Captura silenciosa iniciada: ${data.filename}`, 'success');
+            } else {
+                showToast(`Não foi possível iniciar: ${data.message || data.status}`, 'warning');
+            }
+        } else {
+            const resp = await fetch('/api/capture/stop', { method: 'POST' });
+            const data = await resp.json();
+            window._rawCapturing = false;
+            updateRawCaptureUI({ is_capturing: false });
+            if (data.status === 'capture_stopped') {
+                showToast(`💾 Captura concluída: ${data.filename} (${data.chunks} chunks, ${fmtBytesHuman(data.bytes)}, ${data.duration_s}s)`, 'success');
+            }
+        }
+    } catch (e) {
+        console.error('Falha na captura UART:', e);
+        showToast(`Erro na captura: ${e.message}`, 'error');
+    } finally {
+        if (btn) btn.disabled = false;
+    }
+}
+window.toggleRawUartCapture = toggleRawUartCapture;
+
+async function openRawCapturesModal() {
+    let data;
+    try {
+        const resp = await fetch('/api/capture/list');
+        data = await resp.json();
+    } catch (e) {
+        showToast('Erro ao listar capturas', 'error');
+        return;
+    }
+    const caps = (data && data.captures) || [];
+    const badge = document.getElementById('raw-captures-count-badge');
+    if (badge) { badge.textContent = caps.length; badge.style.display = caps.length ? 'inline-block' : 'none'; }
+
+    const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+    const rows = caps.length ? caps.map(c => {
+        const created = c.created_iso ? esc(c.created_iso.replace('T', ' ').split('.')[0]) : '--';
+        const ports = Array.isArray(c.ports) ? c.ports.join(', ') : '--';
+        const mode = c.capture_only ? '🔇 cru' : '📡 paralelo';
+        const f = encodeURIComponent(c.filename);
+        return `<tr style="border-bottom:1px solid rgba(255,255,255,0.06);">
+            <td style="padding:7px 8px; font-family:var(--font-mono); font-size:11px; color:#f8fafc;">${esc(c.filename)}<div style="color:#64748b; font-size:9.5px;">${created} · ${mode}</div></td>
+            <td style="padding:7px 8px; text-align:right; font-family:var(--font-mono); font-size:11px; color:#cbd5e1;">${esc(c.size_formatted)}</td>
+            <td style="padding:7px 8px; font-family:var(--font-mono); font-size:10px; color:#94a3b8;">${esc(ports)}</td>
+            <td style="padding:7px 8px; text-align:right; white-space:nowrap;">
+                <a class="btn btn-secondary btn-xs" href="/api/capture/download?file=${f}" style="height:22px; font-size:10px; padding:0 6px;" title="Descarregar captura crua (.swraw) para replay fiel">.swraw</a>
+                <a class="btn btn-secondary btn-xs" href="/api/capture/download?file=${f}&format=csv" style="height:22px; font-size:10px; padding:0 6px;" title="Exportar para CSV (inspeção)">CSV</a>
+                <a class="btn btn-secondary btn-xs" href="/api/capture/download?file=${f}&format=jsonl" style="height:22px; font-size:10px; padding:0 6px;" title="Exportar para JSONL (inspeção)">JSONL</a>
+                <button class="btn btn-outline btn-xs" onclick="deleteRawCapture('${esc(c.filename)}')" style="height:22px; font-size:10px; padding:0 6px; color:var(--red); border-color:rgba(239,68,68,0.4);" title="Eliminar">🗑</button>
+            </td></tr>`;
+    }).join('') : `<tr><td colspan="4" style="padding:18px; text-align:center; color:#64748b;">Ainda não existem capturas. Liga as portas e clica em “Iniciar Captura”.</td></tr>`;
+
+    let overlay = document.getElementById('raw-captures-modal-overlay');
+    if (overlay) overlay.remove();
+    overlay = document.createElement('div');
+    overlay.id = 'raw-captures-modal-overlay';
+    overlay.style.cssText = 'position:fixed; inset:0; background:rgba(0,0,0,0.6); z-index:9999; display:flex; align-items:center; justify-content:center; padding:20px;';
+    overlay.onclick = (e) => { if (e.target === overlay) overlay.remove(); };
+    overlay.innerHTML = `<div style="background:#0b1120; border:1px solid rgba(251,191,36,0.3); border-radius:12px; max-width:860px; width:100%; max-height:82vh; overflow:auto; box-shadow:0 20px 60px rgba(0,0,0,0.6);">
+        <div style="display:flex; justify-content:space-between; align-items:center; padding:14px 16px; border-bottom:1px solid rgba(255,255,255,0.08); position:sticky; top:0; background:#0b1120;">
+            <div style="font-weight:800; color:#fbbf24; font-size:14px;">📂 Capturas Silenciosas da UART (${caps.length})</div>
+            <button class="btn btn-secondary btn-xs" onclick="document.getElementById('raw-captures-modal-overlay').remove()" style="height:26px;">✕ Fechar</button>
+        </div>
+        <div style="padding:10px 16px; font-size:11px; color:#94a3b8;">Ficheiro <strong>.swraw</strong> = cópia crua e fiel (use para reproduzir). <strong>CSV/JSONL</strong> = exportação para inspeção. Replay por linha de comando: <code style="color:#cbd5e1;">python python/raw_capture.py replay &lt;ficheiro.swraw&gt;</code></div>
+        <table style="width:100%; border-collapse:collapse;">
+            <thead><tr style="border-bottom:1px solid rgba(255,255,255,0.12); text-align:left;">
+                <th style="padding:8px; font-size:10px; color:#64748b; text-transform:uppercase;">Ficheiro</th>
+                <th style="padding:8px; font-size:10px; color:#64748b; text-transform:uppercase; text-align:right;">Tamanho</th>
+                <th style="padding:8px; font-size:10px; color:#64748b; text-transform:uppercase;">Portas</th>
+                <th style="padding:8px; font-size:10px; color:#64748b; text-transform:uppercase; text-align:right;">Ações</th>
+            </tr></thead>
+            <tbody>${rows}</tbody>
+        </table></div>`;
+    document.body.appendChild(overlay);
+}
+window.openRawCapturesModal = openRawCapturesModal;
+
+async function deleteRawCapture(filename) {
+    if (!confirm(`Eliminar a captura ${filename} (e exportações CSV/JSONL associadas)?`)) return;
+    try {
+        const resp = await fetch('/api/capture/delete', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ filename })
+        });
+        const data = await resp.json();
+        if (data.status === 'success') {
+            showToast(`Captura eliminada: ${filename}`, 'success');
+            openRawCapturesModal();
+        } else {
+            showToast(`Erro: ${data.message || 'não foi possível eliminar'}`, 'error');
+        }
+    } catch (e) {
+        showToast(`Erro ao eliminar: ${e.message}`, 'error');
+    }
+}
+window.deleteRawCapture = deleteRawCapture;
 
 async function toggleLiveStreamRecording() {
     const btn = document.getElementById('btn-live-record-stream');

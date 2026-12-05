@@ -252,6 +252,37 @@
         }
     };
 
+    // Catálogo estrito de nós válidos do enxame (0001..0006)
+    const VALID_SWARM_NODES_SET = new Set(['0001', '0002', '0003', '0004', '0005', '0006']);
+
+    // Paleta determinística e invariante à rotação de líder para todos os 15 pares possíveis
+    const PAIR_PALETTES = {
+        '0001-0002': { accent: '#00e5ff', twrFwd: '#2563eb', twrRev: '#22c55e', tdoa: '#00e5ff' },
+        '0001-0003': { accent: '#ef4444', twrFwd: '#ffd600', twrRev: '#f72585', tdoa: '#ef4444' },
+        '0001-0004': { accent: '#e2e8f0', twrFwd: '#8b5cf6', twrRev: '#ff6d00', tdoa: '#ffffff' },
+        '0001-0005': { accent: '#2dd4bf', twrFwd: '#14b8a6', twrRev: '#84cc16', tdoa: '#2dd4bf' },
+        '0001-0006': { accent: '#fbbf24', twrFwd: '#e879f9', twrRev: '#fb7185', tdoa: '#fbbf24' },
+        '0002-0003': { accent: '#38bdf8', twrFwd: '#0284c7', twrRev: '#38bdf8', tdoa: '#38bdf8' },
+        '0002-0004': { accent: '#a855f7', twrFwd: '#9333ea', twrRev: '#c084fc', tdoa: '#a855f7' },
+        '0002-0005': { accent: '#10b981', twrFwd: '#059669', twrRev: '#34d399', tdoa: '#10b981' },
+        '0002-0006': { accent: '#f59e0b', twrFwd: '#d97706', twrRev: '#fbbf24', tdoa: '#f59e0b' },
+        '0003-0004': { accent: '#f43f5e', twrFwd: '#e11d48', twrRev: '#fb7185', tdoa: '#f43f5e' },
+        '0003-0005': { accent: '#84cc16', twrFwd: '#65a30d', twrRev: '#a3e635', tdoa: '#84cc16' },
+        '0003-0006': { accent: '#ec4899', twrFwd: '#db2777', twrRev: '#f472b6', tdoa: '#ec4899' },
+        '0004-0005': { accent: '#06b6d4', twrFwd: '#0891b2', twrRev: '#22d3ee', tdoa: '#06b6d4' },
+        '0004-0006': { accent: '#8b5cf6', twrFwd: '#7c3aed', twrRev: '#a78bfa', tdoa: '#8b5cf6' },
+        '0005-0006': { accent: '#eab308', twrFwd: '#ca8a04', twrRev: '#facc15', tdoa: '#eab308' }
+    };
+
+    function hexToRgba(hex, alpha) {
+        const clean = String(hex || '#38bdf8').replace('#', '');
+        if (clean.length !== 6) return `rgba(56, 189, 248, ${alpha})`;
+        const r = parseInt(clean.substring(0, 2), 16);
+        const g = parseInt(clean.substring(2, 4), 16);
+        const b = parseInt(clean.substring(4, 6), 16);
+        return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+    }
+
     function resolveChannelInfo(chKey) {
         const master = (window.LiveState?.currentMasterId || '0001').toUpperCase().padStart(4, '0');
         const match = chKey.match(/^([0-9A-Fa-f]{4})->([0-9A-Fa-f]{4})(?::(tdoa|twr))?/i);
@@ -261,7 +292,7 @@
                 bg: 'rgba(56, 189, 248, 0.15)',
                 name: chKey,
                 proto: chKey.toLowerCase().includes('tdoa') ? 'TDoA' : 'TWR',
-                isPrimary: false,
+                isPrimary: true,
                 remoteNode: null,
                 src: '',
                 dst: ''
@@ -272,47 +303,28 @@
         const isTdoa = match[3] ? (match[3].toLowerCase() === 'tdoa') : chKey.toLowerCase().includes('tdoa');
         const proto = isTdoa ? 'TDoA' : 'TWR';
 
+        const pairKey = [src, dst].sort().join('-');
+        const pairPal = PAIR_PALETTES[pairKey] || PAIR_PALETTES['0001-0002'];
         const isSrcMaster = (src === master);
         const isDstMaster = (dst === master);
         const isPrimary = (isSrcMaster || isDstMaster);
         const remoteNode = isSrcMaster ? dst : (isDstMaster ? src : dst);
-        const palette = NODE_PALETTES[remoteNode] || NODE_PALETTES['0002'];
 
-        const masterNum = parseInt(master, 16);
-        const remoteNum = parseInt(remoteNode, 16);
-        const mTag = 'M' + masterNum.toString().padStart(2, '0');
-        const sTag = 'S' + remoteNum.toString().padStart(2, '0');
+        const srcNum = parseInt(src, 16);
+        const dstNum = parseInt(dst, 16);
+        const srcTag = (isSrcMaster ? 'M' : 'N') + srcNum.toString().padStart(2, '0');
+        const dstTag = (isDstMaster ? 'M' : 'N') + dstNum.toString().padStart(2, '0');
 
-        let name = '';
-        let border = '#38bdf8';
-        let bg = 'rgba(56, 189, 248, 0.15)';
+        let border = pairPal.accent;
         let dash = undefined;
-
-        if (isPrimary) {
-            if (isTdoa) {
-                name = `${mTag} → ${sTag} [TDoA]`;
-                border = palette.tdoa.border;
-                bg = palette.tdoa.bg;
-                dash = palette.tdoa.dash;
-            } else {
-                if (isSrcMaster) {
-                    name = `${mTag} → ${sTag} [TWR]`;
-                    border = palette.twrMtoS.border;
-                    bg = palette.twrMtoS.bg;
-                } else {
-                    name = `${sTag} → ${mTag} [TWR]`;
-                    border = palette.twrStoM.border;
-                    bg = palette.twrStoM.bg;
-                }
-            }
+        if (isTdoa) {
+            border = pairPal.tdoa;
+            dash = [4, 4];
         } else {
-            const sSrc = 'S' + parseInt(src, 16).toString().padStart(2, '0');
-            const sDst = 'S' + parseInt(dst, 16).toString().padStart(2, '0');
-            name = `${sSrc} → ${sDst} [${proto}]`;
-            border = isTdoa ? '#94a3b8' : '#64748b';
-            bg = 'rgba(100, 116, 139, 0.12)';
-            dash = [3, 3];
+            border = (src < dst) ? pairPal.twrFwd : pairPal.twrRev;
         }
+        const bg = hexToRgba(border, 0.16);
+        const name = `${srcTag} → ${dstTag} [${proto}]`;
 
         return {
             border,
@@ -323,6 +335,7 @@
             isPrimary,
             remoteNode,
             masterNode: master,
+            pairKey,
             src,
             dst
         };
@@ -422,7 +435,7 @@
                 pairs: new Set(),       // '0001-0002', 'hub-0002', etc.
                 directions: new Set(),  // '0001->0002:tdoa', etc.
                 protocol: 'all',        // 'all' | 'tdoa' | 'twr'
-                scope: 'primary',       // Padrão: 'primary' (Só Hub - foco no par Master-Slave)
+                scope: 'all',           // Padrão: 'all' (Invariante à rotação de Master na janela temporal)
                 hideAllLinks: false     // Quando true ('Nenhum'), oculta temporariamente todas as séries RF
             };
             this.detectedPairs = new Set();
@@ -1416,12 +1429,16 @@
         }
 
         getAvailableRfPairs() {
-            const master = (window.LiveState?.currentMasterId || '0001').toUpperCase().padStart(4, '0');
             const pairsSet = new Set();
 
-            // 1. Pares detetados nos registos brutos ou buffers de canal
+            // 1. Pares detetados nos registos brutos ou buffers de canal (validando catálogo 0001..0006)
             if (this.detectedPairs && this.detectedPairs.size > 0) {
-                this.detectedPairs.forEach(p => pairsSet.add(p));
+                this.detectedPairs.forEach(p => {
+                    const [a, b] = String(p).split('-');
+                    if (VALID_SWARM_NODES_SET.has(a) && VALID_SWARM_NODES_SET.has(b) && a !== b) {
+                        pairsSet.add(p);
+                    }
+                });
             }
             if (this.channelBuffers && this.channelBuffers.size > 0) {
                 this.channelBuffers.forEach((arr, chKey) => {
@@ -1430,8 +1447,10 @@
                     if (parts.length === 2) {
                         const s = normalizeId(parts[0]);
                         const d = normalizeId(parts[1]);
-                        if (s && d && s !== '0000' && d !== '0000' && s !== d) {
-                            pairsSet.add([s, d].sort().join('-'));
+                        if (VALID_SWARM_NODES_SET.has(s) && VALID_SWARM_NODES_SET.has(d) && s !== d) {
+                            const pairKey = [s, d].sort().join('-');
+                            pairsSet.add(pairKey);
+                            this.detectedPairs.add(pairKey);
                         }
                     }
                 });
@@ -1444,7 +1463,7 @@
                     if (!r) continue;
                     const s = normalizeId(r.src || r.src_addr || '');
                     const d = normalizeId(r.dst || r.dst_addr || '');
-                    if (s && d && s !== '0000' && d !== '0000' && s !== d && !s.includes('*') && !d.includes('*')) {
+                    if (VALID_SWARM_NODES_SET.has(s) && VALID_SWARM_NODES_SET.has(d) && s !== d) {
                         const pairKey = [s, d].sort().join('-');
                         pairsSet.add(pairKey);
                         this.detectedPairs.add(pairKey);
@@ -1452,29 +1471,25 @@
                 }
             }
 
-            // 2. Garantir sempre os pares canónicos primários da topologia de 6 nós (0001 <-> 0002..0006)
-            // mais quaisquer outros nós conhecidos em window.LiveState?.nodes
+            // 2. Garantir sempre os pares canónicos da topologia de 6 nós (0001 <-> 0002..0006)
+            // e consultar window.LiveState.nodes filtrando estritamente pelo catálogo VALID_SWARM_NODES_SET
             const knownNodes = new Set(['0001', '0002', '0003', '0004', '0005', '0006']);
             if (window.LiveState && window.LiveState.nodes && typeof window.LiveState.nodes === 'object') {
                 Object.keys(window.LiveState.nodes).forEach(nid => {
                     const clean = normalizeId(nid);
-                    if (clean && clean !== '0000' && !clean.includes('*')) {
+                    if (VALID_SWARM_NODES_SET.has(clean)) {
                         knownNodes.add(clean);
                     }
                 });
             }
             knownNodes.forEach(slaveId => {
-                if (slaveId !== master) {
-                    pairsSet.add([master, slaveId].sort().join('-'));
+                if (slaveId !== '0001') {
+                    pairsSet.add(['0001', slaveId].sort().join('-'));
                 }
             });
 
-            return Array.from(pairsSet).sort((a, b) => {
-                const aHasMaster = a.includes(master) ? 0 : 1;
-                const bHasMaster = b.includes(master) ? 0 : 1;
-                if (aHasMaster !== bHasMaster) return aHasMaster - bHasMaster;
-                return a.localeCompare(b);
-            });
+            // Ordenação canónica determinística (0001-0002 .. 0005-0006), invariante à rotação de Master
+            return Array.from(pairsSet).sort((a, b) => a.localeCompare(b));
         }
 
         toggleQuickLinkPair(pairKey) {
@@ -1520,6 +1535,7 @@
         selectAllQuickLinks() {
             const uid = this.canvasId;
             this.filters.hideAllLinks = false;
+            this.filters.scope = 'all';
             this.filters.pairs.clear();
             this.filters.modules.clear();
             this.filters.directions.clear();
@@ -1561,17 +1577,20 @@
             const master = (window.LiveState?.currentMasterId || '0001').toUpperCase().padStart(4, '0');
             const availablePairs = this.getAvailableRfPairs();
             const isNone = Boolean(this.filters.hideAllLinks);
-            const isAll = !isNone && this.filters.pairs.size === 0 && this.filters.modules.size === 0 && this.filters.directions.size === 0;
+            const isAll = !isNone && this.filters.scope === 'all' && this.filters.pairs.size === 0 && this.filters.modules.size === 0 && this.filters.directions.size === 0;
 
             const activeSet = new Set();
             availablePairs.forEach(pairKey => {
                 if (isNone) return;
-                if (isAll) {
+                const [nA, nB] = pairKey.split('-');
+                const isPrimary = (nA === master || nB === master);
+                if (this.filters.scope === 'primary' && !isPrimary) return;
+                if (this.filters.scope === 'mesh' && isPrimary) return;
+
+                if (this.filters.pairs.size === 0 && this.filters.modules.size === 0 && this.filters.directions.size === 0) {
                     activeSet.add(pairKey);
                     return;
                 }
-                const [nA, nB] = pairKey.split('-');
-                const isPrimary = (nA === master || nB === master);
                 const remoteNode = (nA === master) ? nB : ((nB === master) ? nA : null);
 
                 let pairActive = false;
@@ -1586,7 +1605,7 @@
                 if (pairActive) activeSet.add(pairKey);
             });
 
-            const sig = `${master}|${isAll}|${isNone}|${availablePairs.join(',')}|${Array.from(activeSet).join(',')}`;
+            const sig = `${this.filters.scope}|${isAll}|${isNone}|${availablePairs.join(',')}|${Array.from(activeSet).join(',')}`;
             if (!force && this._lastQuickLinksSignature === sig) {
                 return;
             }
@@ -1599,10 +1618,8 @@
 
             chipsContainer.innerHTML = availablePairs.map(pairKey => {
                 const [nA, nB] = pairKey.split('-');
-                const isPrimary = (nA === master || nB === master);
-                const remoteNode = (nA === master) ? nB : ((nB === master) ? nA : nB);
-                const palette = NODE_PALETTES[remoteNode] || NODE_PALETTES['0002'];
-                const accent = isPrimary ? (palette.tdoa?.border || palette.twrMtoS?.border || '#38bdf8') : '#94a3b8';
+                const pairPal = PAIR_PALETTES[pairKey] || PAIR_PALETTES['0001-0002'];
+                const accent = pairPal.accent || '#38bdf8';
                 const isChecked = activeSet.has(pairKey);
                 const isIsolated = !isAll && !isNone && activeSet.has(pairKey);
                 const labelText = `${nA} ↔ ${nB}`;
@@ -1715,7 +1732,7 @@
             this.filters.pairs.clear();
             this.filters.directions.clear();
             this.filters.protocol = 'all';
-            this.filters.scope = 'primary';
+            this.filters.scope = 'all';
             this.filters.hideAllLinks = false;
 
             const uid = this.canvasId;
@@ -1772,8 +1789,8 @@
             const src = normalizeId(r.src || r.src_addr || '');
             const dst = normalizeId(r.dst || r.dst_addr || '');
 
-            // Eliminar medições inválidas ou auto-medições espúrias (src === dst)
-            if (!src || !dst || src === '0000' || dst === '0000' || src === dst) return false;
+            // Eliminar medições inválidas, nós fora do catálogo 0001..0006 ou auto-medições espúrias (src === dst)
+            if (!VALID_SWARM_NODES_SET.has(src) || !VALID_SWARM_NODES_SET.has(dst) || src === dst) return false;
 
             const proto = (r.protocol || r.lastProto || (r.packet_type ? r.packet_type : (r.type === 'tdoa' ? 'TDOA' : 'TWR'))).toUpperCase();
             const isTdoa = (proto === 'TDOA' || proto === 'OWR');
@@ -2083,18 +2100,21 @@
             // Se existirem channelBuffers dedicados (Live), usá-los para garantir preservação completa sem atropelamento
             const channelGroups = new Map();
 
-            if (this.mode === 'live' && this.channelBuffers && this.channelBuffers.size > 0) {
+            const useFastChannelBuffers = Boolean(this.mode === 'live' && this.channelBuffers && this.channelBuffers.size > 0);
+            let fastFilteredCount = 0;
+            if (useFastChannelBuffers) {
                 this.channelBuffers.forEach((ptsArray, chKey) => {
                     if (!ptsArray || ptsArray.length === 0) return;
                     const parts = chKey.replace(/:(tdoa|twr)$/i, '').split('->');
                     if (parts.length === 2) {
                         const s = normalizeId(parts[0]);
                         const d = normalizeId(parts[1]);
-                        if (!s || !d || s === '0000' || d === '0000' || s === d) return;
+                        if (!VALID_SWARM_NODES_SET.has(s) || !VALID_SWARM_NODES_SET.has(d) || s === d) return;
                     }
                     const sample = ptsArray[ptsArray.length - 1];
                     if (this.matchesFilters(sample)) {
                         channelGroups.set(chKey, ptsArray);
+                        fastFilteredCount += ptsArray.length;
                     }
                 });
             } else {
@@ -2124,7 +2144,7 @@
             if (typeof this.onFilterChange === 'function') {
                 this.onFilterChange({
                     totalRaw: this.rawRecords.length,
-                    totalFiltered: this.records ? this.records.length : this.rawRecords.length,
+                    totalFiltered: useFastChannelBuffers ? fastFilteredCount : (this.records ? this.records.length : this.rawRecords.length),
                     filters: this.filters
                 });
             }
@@ -2148,8 +2168,8 @@
                 // Tolerâncias científicas rigorosas de continuidade:
                 // TDoA (250-1000 Hz, nominal inter-packet 2-4ms): tolerância a jitter e perda de pacotes RF (200ms)
                 // TWR (sincronização periódica a cada 10s nominal): continuidade Sample & Hold de até 35s
-                const syncPeriod = Number(this.syncPeriod_s || 10.0);
-                const maxAllowedGap = isTwr ? Math.max(2.5, Math.min(syncPeriod * 1.5, 12.0)) : 0.200;
+                const syncPeriod = Number(this.syncPeriod_s || 2.0);
+                const maxAllowedGap = isTwr ? Math.max(2.0, Math.min(syncPeriod * 1.5, 3.5)) : 0.250;
 
                 const pts = [];
                 const isTimeAxis = (this.xAxis === 't_global' || this.xAxis === 'elapsed');
