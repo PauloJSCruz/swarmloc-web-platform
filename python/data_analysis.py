@@ -5240,8 +5240,94 @@ def get_documentation_roots():
     return roots
 
 
+# ============================================================================
+# Controlo do processo do servidor (painel on/off + LED de estado no web app)
+# ----------------------------------------------------------------------------
+# Endpoints: GET /api/server/info, POST /api/server/stop, POST /api/server/restart.
+# 'stop' = saída limpa (exit 0): no Pi sob systemd (Restart=on-failure) fica em
+# baixo; no PC (shell sem relançamento) fica em baixo. 'restart' = sob systemd
+# sai com código de falha para o systemd relançar; caso contrário relança um
+# filho destacado após o pai libertar a porta.
+# ============================================================================
+SERVER_START_EPOCH = time.time()
+
+
+def _server_role():
+    if os.name == "nt":
+        return "pc"
+    if sys.platform.startswith("linux"):
+        return "raspi"
+    return "host"
+
+
+def _server_info():
+    now = time.time()
+    return {
+        "status": "ok",
+        "role": _server_role(),
+        "hostname": socket.gethostname(),
+        "pid": os.getpid(),
+        "platform": sys.platform,
+        "python": sys.version.split()[0],
+        "started_epoch": SERVER_START_EPOCH,
+        "uptime_s": round(now - SERVER_START_EPOCH, 1),
+        "systemd": bool(os.environ.get("INVOCATION_ID")),
+        "time": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+
+
+def _restart_server_process():
+    # Pi sob systemd: sair com código de falha -> systemd (Restart=on-failure) relança.
+    if os.name != "nt" and os.environ.get("INVOCATION_ID"):
+        os._exit(3)
+    # Caso geral: relançar o servidor com um shim que espera o pai libertar a
+    # porta :8080 (sleep) e só depois arranca.
+    try:
+        py = sys.executable
+        script = os.path.abspath(__file__)
+        args = list(sys.argv[1:])
+        cwd = os.getcwd()
+        shim_src = (
+            "import time, os, sys\n"
+            "time.sleep(2.0)\n"
+            "os.chdir(%r)\n"
+            "os.execv(%r, [%r, %r] + %r)\n"
+        ) % (cwd, py, py, script, args)
+        if os.name == "nt":
+            # Sob o Job Object do Traycer, um filho normal (mesmo DETACHED) é morto
+            # quando o pai sai. Lançar via WMI (Win32_Process.Create) cria o processo
+            # sob o WmiPrvSE, FORA do job, por isso sobrevive.
+            import tempfile
+            shim_path = os.path.join(tempfile.gettempdir(), "swarmloc_relaunch.py")
+            with open(shim_path, "w", encoding="utf-8") as fh:
+                fh.write(shim_src)
+            cmdline = '"%s" "%s"' % (py, shim_path)
+            ps = (
+                "Invoke-CimMethod -ClassName Win32_Process -MethodName Create "
+                "-Arguments @{CommandLine='%s'} | Out-Null"
+            ) % cmdline.replace("'", "''")
+            subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+                timeout=15, capture_output=True
+            )
+        else:
+            subprocess.Popen([py, "-c", shim_src], close_fds=True, start_new_session=True)
+    except Exception:
+        pass
+    os._exit(0)
+
+
 class SwarmLocHttpHandler(http.server.BaseHTTPRequestHandler):
     """Handler HTTP para servir a aplicação Web científica e API REST enriquecida."""
+
+    def do_OPTIONS(self):
+        # Preflight CORS para controlo cross-origin (painel do PC a comandar o Pi e vice-versa)
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     def log_message(self, format, *args):
         # Silenciar logs ruidosos para manter terminal legível
@@ -5492,6 +5578,11 @@ class SwarmLocHttpHandler(http.server.BaseHTTPRequestHandler):
             })
             return
 
+        # 6.45. API REST: Info do próprio servidor (LED de estado do painel on/off)
+        if path == "/api/server/info":
+            self.send_json_response(_server_info())
+            return
+
         # 6.5. API REST: Telemetria e Estado em Tempo Real
         if path == "/api/live/status":
             query = urllib.parse.parse_qs(url.query)
@@ -5649,6 +5740,25 @@ class SwarmLocHttpHandler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         url = urllib.parse.urlparse(self.path)
         path = url.path
+
+        # 0.00 API REST: Controlo do processo do servidor (painel on/off)
+        if path == "/api/server/stop":
+            self.send_json_response({"status": "ok", "action": "stop", "role": _server_role(), "pid": os.getpid()})
+            try:
+                self.wfile.flush()
+            except Exception:
+                pass
+            threading.Timer(0.4, lambda: os._exit(0)).start()
+            return
+
+        if path == "/api/server/restart":
+            self.send_json_response({"status": "ok", "action": "restart", "role": _server_role(), "pid": os.getpid()})
+            try:
+                self.wfile.flush()
+            except Exception:
+                pass
+            threading.Timer(0.4, _restart_server_process).start()
+            return
 
         # 0.0 API REST: Atualizar Documentacao Interativa Doxygen + Graphviz AST Flow
         if path == "/api/docs/update":
