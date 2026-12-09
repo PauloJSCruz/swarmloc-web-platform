@@ -4939,6 +4939,28 @@ class LiveTelemetryEngine:
 
 GLOBAL_TELEMETRY_ENGINE = LiveTelemetryEngine()
 
+# ---------------------------------------------------------------------------
+# Posicoes relativas 3D (relpos3d.py): fusao de distancias por par, MDS + SMACOF
+# ponderado, Procrustes e Kalman por no. O servidor do PC junta as arestas do Pi.
+# ---------------------------------------------------------------------------
+from relpos3d import RelPos3D
+
+
+def _relpos_messages():
+    with GLOBAL_TELEMETRY_ENGINE.lock:
+        return list(GLOBAL_TELEMETRY_ENGINE.messages)
+
+
+def _relpos_default_peer():
+    env = os.environ.get("SWARMLOC_RELPOS_PEER")
+    if env is not None:
+        return env
+    return "http://100.88.213.44:8080" if _server_role() == "pc" else ""
+
+
+RELPOS3D = RelPos3D(_relpos_messages)
+RELPOS3D_VALIDATION_LOG = RELPOS3D_VALIDATION_LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "relpos3d_validacoes.jsonl")
+
 # =============================================================================
 # 4. SERVIDOR HTTP REST E SERVIÇO DE FICHEIROS ESTÁTICOS
 # =============================================================================
@@ -5600,6 +5622,18 @@ class SwarmLocHttpHandler(http.server.BaseHTTPRequestHandler):
             self.send_json_response(GLOBAL_TELEMETRY_ENGINE._build_uwb_monitor())
             return
 
+        # Posicoes relativas 3D: arestas locais (para o servidor par) e solucao completa
+        if path == "/api/live/relpos3d/edges":
+            self.send_json_response({"role": _server_role(), "t": time.time(), "edges": RELPOS3D.local_edges()})
+            return
+        if path == "/api/live/relpos3d":
+            qs = urllib.parse.parse_qs(url.query)
+            peer = qs["peer"][0] if "peer" in qs else _relpos_default_peer()
+            self.send_json_response(RELPOS3D.update(peer_url=peer))
+            return
+
+        # 6.55. API REST: Captura Silenciosa da UART — estado, listagem e download
+
         # 6.55. API REST: Captura Silenciosa da UART — estado, listagem e download
         if path == "/api/capture/status":
             self.send_json_response(GLOBAL_TELEMETRY_ENGINE.get_raw_capture_status())
@@ -5749,6 +5783,28 @@ class SwarmLocHttpHandler(http.server.BaseHTTPRequestHandler):
             except Exception:
                 pass
             threading.Timer(0.4, lambda: os._exit(0)).start()
+            return
+
+        if path in ("/api/live/relpos3d/validate", "/api/live/relpos3d/reset"):
+            content_length = int(self.headers.get("Content-Length", 0))
+            body = self.rfile.read(content_length) if content_length > 0 else b"{}"
+            try:
+                payload = json.loads(body.decode("utf-8") or "{}")
+            except Exception:
+                payload = {}
+            if path.endswith("/reset"):
+                with RELPOS3D.lock:
+                    RELPOS3D.reset()
+                self.send_json_response({"status": "ok"})
+                return
+            res = RELPOS3D.validate(payload.get("truth") or {}, use=payload.get("use", "pos"))
+            if res.get("ok"):
+                try:
+                    with open(RELPOS3D_VALIDATION_LOG, "a", encoding="utf-8") as fh:
+                        fh.write(json.dumps(dict(res, truth=payload.get("truth"), saved_at=time.time())) + "\n")
+                except Exception:
+                    pass
+            self.send_json_response(res)
             return
 
         if path == "/api/server/restart":
