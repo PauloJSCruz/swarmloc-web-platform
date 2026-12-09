@@ -4959,7 +4959,7 @@ def _relpos_default_peer():
 
 
 RELPOS3D = RelPos3D(_relpos_messages)
-RELPOS3D_VALIDATION_LOG = RELPOS3D_VALIDATION_LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "relpos3d_validacoes.jsonl")
+RELPOS3D_VALIDATION_LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "relpos3d_validacoes.jsonl")
 
 # =============================================================================
 # 4. SERVIDOR HTTP REST E SERVIÇO DE FICHEIROS ESTÁTICOS
