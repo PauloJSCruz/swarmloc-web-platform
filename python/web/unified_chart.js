@@ -429,6 +429,12 @@
             this.windowDuration_s = (this.mode === 'live') ? 60 : null; // Live = padrão 60s
             this.styleType = 'line_points'; // 'line_points' | 'line' | 'points'
 
+            // Grelha de subslots TDMA sobreposta (Opção B: tempo real + fronteiras/rótulos de subslot).
+            // Só desenha em eixos de tempo ('t_global'/'elapsed'). Ligada por omissão no Live.
+            this.showSubslotGrid = (this.mode === 'live');
+            this._subSig = null;   // assinatura de cache dos segmentos de subslot
+            this._subCache = null; // { segs, bounds } em cache
+
             // Filtros Interativos Combináveis (Interseção Rigorosa)
             this.filters = {
                 modules: new Set(),     // '0001'..'0006'
@@ -748,6 +754,7 @@
                 data: {
                     datasets: []
                 },
+                plugins: [ this._subslotGridPlugin() ],
                 options: {
                     responsive: true,
                     maintainAspectRatio: false,
@@ -1023,6 +1030,10 @@
                             <span>⟲</span>
                             <span>Zoom</span>
                         </button>
+                        <button type="button" class="btn btn-outline btn-xs" id="${uid}-btn-subslot" title="Mostrar/ocultar a grelha de subslots TDMA sobreposta (só em eixo de tempo: TG ou Δt)" style="height:25px; padding:0 7px; border-radius:5px; display:inline-flex; align-items:center; gap:3px; font-size:10.5px; font-weight:700; ${this.showSubslotGrid ? 'color:#fff; background:var(--cyan); border-color:var(--cyan);' : 'color:var(--cyan); border-color:rgba(56,189,248,0.5);'}">
+                            <span>▦</span>
+                            <span>Subslots</span>
+                        </button>
 
                         <!-- Botão Accordion de Filtros com Badge Dinâmico -->
                         <button type="button" class="btn btn-outline btn-xs" id="${uid}-btn-toggle-filters" title="Abrir ou Ocultar gaveta de filtros de séries" style="height:25px; padding:0 8px; border-radius:5px; display:inline-flex; align-items:center; gap:4px; font-weight:700; color:var(--cyan); border-color:rgba(56,189,248,0.5); background:rgba(56,189,248,0.1); font-size:10.5px; cursor:pointer;">
@@ -1155,6 +1166,10 @@
 
             const selY = document.getElementById(`${uid}-select-y`);
             if (selY) selY.addEventListener('change', (e) => this.setYAxis(e.target.value));
+
+            // Toggle da grelha de subslots TDMA (Opção B)
+            const btnSub = document.getElementById(`${uid}-btn-subslot`);
+            if (btnSub) btnSub.addEventListener('click', () => this.toggleSubslotGrid());
 
             // Listener Janela
             const selWin = document.getElementById(`${uid}-select-window`);
@@ -1903,6 +1918,186 @@
             }
 
             return records;
+        }
+
+        // ====================================================================
+        // Grelha de subslots TDMA (Opção B) — overlay em tempo real
+        // --------------------------------------------------------------------
+        // Lê o subslot do emissor a partir dos próprios pontos já desenhados
+        // (raw.subslot), por isso usa EXATAMENTE o mesmo X do gráfico. Desenha
+        // bandas + fronteiras tracejadas por subslot e rótulos 's<n>' no topo.
+        // Fronteiras entre voltas do enxame (gap temporal >> inter-subslot) são
+        // marcadas a rosa (troca de volta/master). Só valores reportados.
+        // ====================================================================
+        _subslotGridPlugin() {
+            const self = this;
+            return {
+                id: 'subslotGrid',
+                beforeDatasetsDraw(chart) { self._drawSubslotGrid(chart, 'bands'); },
+                afterDatasetsDraw(chart) { self._drawSubslotGrid(chart, 'labels'); }
+            };
+        }
+
+        _computeSubslotSegs(chart) {
+            const xS = chart.scales && chart.scales.x;
+            if (!xS) return null;
+            const xMin = xS.min, xMax = xS.max;
+            if (!isFinite(xMin) || !isFinite(xMax) || xMax <= xMin) return null;
+
+            const dss = (chart.data && chart.data.datasets) ? chart.data.datasets : [];
+            let total = 0;
+            for (const ds of dss) total += (ds.data ? ds.data.length : 0);
+
+            // Cache: recomputa só quando a janela ou o nº de pontos muda de forma percetível
+            const sig = this.xAxis + '|' + Math.round(xMin * 20) + '|' + Math.round(xMax * 20) + '|' + total;
+            if (this._subSig === sig && this._subCache) return this._subCache;
+
+            const pts = [];
+            for (let d = 0; d < dss.length; d++) {
+                const ds = dss[d];
+                if (ds.hidden) continue;
+                const data = ds.data || [];
+                for (let i = 0; i < data.length; i++) {
+                    const p = data[i];
+                    if (!p || p.isBoundary) continue;
+                    const r = p.raw;
+                    if (!r) continue;
+                    let sub = (r.subslot !== undefined && r.subslot !== null)
+                        ? Number(r.subslot)
+                        : ((r.slot_idx !== undefined && r.slot_idx !== null) ? Number(r.slot_idx) : NaN);
+                    if (!isFinite(sub) || sub <= 0) continue;
+                    const x = Number(p.x);
+                    if (!isFinite(x) || x < xMin || x > xMax) continue;
+                    pts.push({ x: x, sub: sub });
+                }
+            }
+
+            if (pts.length < 2) { this._subSig = sig; this._subCache = null; return null; }
+            pts.sort((a, b) => a.x - b.x);
+
+            // Espaçamento típico entre pontos adjacentes -> limiar de fim de volta (superframe).
+            // Gaps inter-subslot são curtos (ms); o intervalo entre voltas é muito maior.
+            const deltas = [];
+            for (let i = 1; i < pts.length; i++) deltas.push(pts[i].x - pts[i - 1].x);
+            let medDelta = 0;
+            if (deltas.length) {
+                const s = deltas.slice().sort((a, b) => a - b);
+                medDelta = s[Math.floor(s.length / 2)];
+            }
+            const roundThresh = Math.max(medDelta * 3, 0.1); // s
+
+            // Segmenta por transição de subslot OU por gap temporal grande.
+            // O gap trata o caso de uma volta terminar e a seguinte começar no mesmo
+            // subslot (ex.: ...s5 | s5...): sem isto os dois fundir-se-iam e a fronteira
+            // de volta perder-se-ia. Colapsa também relatos duplicados de vários módulos.
+            const segs = [];
+            for (let i = 0; i < pts.length; i++) {
+                const q = pts[i];
+                const last = segs.length ? segs[segs.length - 1] : null;
+                const bigGap = last ? (q.x - last.xLast) > roundThresh : false;
+                if (!last || last.sub !== q.sub || bigGap) segs.push({ sub: q.sub, xFirst: q.x, xLast: q.x });
+                else last.xLast = q.x;
+            }
+            if (segs.length < 1) { this._subSig = sig; this._subCache = null; return null; }
+
+            const bounds = [];
+            bounds.push({ x: segs[0].xFirst, round: false });
+            for (let i = 1; i < segs.length; i++) {
+                const gap = segs[i].xFirst - segs[i - 1].xLast;
+                bounds.push({ x: (segs[i - 1].xLast + segs[i].xFirst) / 2, round: gap > roundThresh });
+            }
+            bounds.push({ x: segs[segs.length - 1].xLast, round: false });
+
+            this._subSig = sig;
+            this._subCache = { segs: segs, bounds: bounds };
+            return this._subCache;
+        }
+
+        _drawSubslotGrid(chart, phase) {
+            if (!this.showSubslotGrid) return;
+            if (this.xAxis !== 't_global' && this.xAxis !== 'elapsed') return;
+            const area = chart.chartArea;
+            const xS = chart.scales && chart.scales.x;
+            if (!area || !xS) return;
+
+            const data = this._computeSubslotSegs(chart);
+            if (!data || !data.segs.length) return;
+            const segs = data.segs, bounds = data.bounds;
+            const ctx = chart.ctx;
+            const px = (v) => xS.getPixelForValue(v);
+
+            // Densidade: numa janela larga há subslots a mais para desenhar legível.
+            // Quando as colunas ficam < ~4 px, mostra só as fronteiras de volta (rosa),
+            // que são esparsas; as linhas/bandas/rótulos de subslot voltam com o zoom.
+            const colAvg = (area.right - area.left) / Math.max(1, segs.length);
+            const dense = colAvg < 4;
+
+            if (phase === 'bands') {
+                ctx.save();
+                // Bandas alternadas por subslot (coluna) — só quando há espaço
+                if (!dense) {
+                    for (let i = 0; i < segs.length; i++) {
+                        const xl = px(bounds[i].x), xr = px(bounds[i + 1].x);
+                        if (xr <= xl) continue;
+                        ctx.fillStyle = (i % 2 === 0) ? 'rgba(255,255,255,0.045)' : 'rgba(255,255,255,0.015)';
+                        ctx.fillRect(xl, area.top, xr - xl, area.bottom - area.top);
+                    }
+                }
+                // Fronteiras de subslot (branco tracejado) e de volta/master (rosa)
+                for (let i = 0; i < bounds.length; i++) {
+                    if (dense && !bounds[i].round) continue; // em alta densidade só as voltas
+                    const X = px(bounds[i].x);
+                    if (X < area.left - 1 || X > area.right + 1) continue;
+                    ctx.beginPath();
+                    ctx.moveTo(X, area.top);
+                    ctx.lineTo(X, area.bottom);
+                    if (bounds[i].round) {
+                        ctx.strokeStyle = 'rgba(251,113,133,0.9)';
+                        ctx.lineWidth = 1.4;
+                        ctx.setLineDash([]);
+                    } else {
+                        ctx.strokeStyle = 'rgba(255,255,255,0.20)';
+                        ctx.lineWidth = 1;
+                        ctx.setLineDash([3, 3]);
+                    }
+                    ctx.stroke();
+                }
+                ctx.setLineDash([]);
+                ctx.restore();
+            } else {
+                // Rótulos 's<n>' centrados na coluna, no topo da área útil
+                ctx.save();
+                ctx.font = '600 9.5px ui-monospace, monospace';
+                ctx.textAlign = 'center';
+                ctx.textBaseline = 'top';
+                ctx.fillStyle = 'rgba(203,213,225,0.95)';
+                for (let i = 0; i < segs.length; i++) {
+                    const xl = px(bounds[i].x), xr = px(bounds[i + 1].x);
+                    if ((xr - xl) < 12) continue; // coluna demasiado estreita p/ rótulo legível
+                    const cx = (xl + xr) / 2;
+                    if (cx < area.left || cx > area.right) continue;
+                    ctx.fillText('s' + segs[i].sub, cx, area.top + 2);
+                }
+                ctx.restore();
+            }
+        }
+
+        toggleSubslotGrid() {
+            this.showSubslotGrid = !this.showSubslotGrid;
+            this._subSig = null; // força recomputo
+            const btn = document.getElementById(`${this.canvasId}-btn-subslot`);
+            if (btn) {
+                if (this.showSubslotGrid) {
+                    btn.style.color = '#fff';
+                    btn.style.background = 'var(--cyan)';
+                    btn.style.borderColor = 'var(--cyan)';
+                } else {
+                    btn.style.color = 'var(--cyan)';
+                    btn.style.background = '';
+                    btn.style.borderColor = 'rgba(56,189,248,0.5)';
+                }
+            }
+            if (this.chart) this.chart.update('none');
         }
 
         extractX(r, index, t0_hw_us) {

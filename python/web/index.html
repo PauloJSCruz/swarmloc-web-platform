@@ -66,10 +66,15 @@
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"></polyline><polyline points="1 20 1 14 7 14"></polyline><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path></svg>
                 Atualizar Disco
             </button>
-            <div class="server-status">
-                <span class="status-dot"></span>
-                <span>Servidor Ativo</span>
-            </div>
+            <button id="btn-module-leds-toggle" class="btn-led-toggle is-on" type="button" onclick="toggleModuleLeds()" aria-pressed="true" aria-label="Alternar LEDs dos módulos" title="LEDs dos módulos: ligados (clique para desligar)">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M9 18h6"></path>
+                    <path d="M10 22h4"></path>
+                    <path d="M12 2a7 7 0 0 0-4 12.74V16a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1v-1.26A7 7 0 0 0 12 2z"></path>
+                </svg>
+                <span class="led-indicator-dot" aria-hidden="true"></span>
+            </button>
+            <div id="server-control-panel" class="server-control-panel" title="Estado e controlo dos servidores (LED verde = ativo, vermelho = em baixo)"></div>
         </div>
     </header>
 
@@ -795,6 +800,7 @@
                                 <button class="btn btn-secondary btn-xs" onclick="sendLiveCommand('i', 'all')">🔍 WhoAmI</button>
                                 <button class="btn btn-secondary btn-xs" onclick="sendLiveCommand('d', 'all')">💾 Dump</button>
                                 <button class="btn btn-secondary btn-xs" onclick="sendLiveCommand('s', 'master')">👥 Escravos</button>
+                                <button class="btn btn-secondary btn-xs" id="btn-cmd-module-leds" onclick="toggleModuleLeds()" title="Ligar ou desligar os LEDs físicos de todos os módulos">💡 LEDs: ON</button>
                                 <button class="btn btn-outline btn-xs" onclick="confirmResetLiveNodes()" style="color:var(--red); border-color:rgba(239,68,68,0.4);">🔄 Reset NVIC</button>
                             </div>
                         </div>

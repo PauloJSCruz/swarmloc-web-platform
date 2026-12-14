@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="pt">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SwarmLoc · Posições relativas 3D</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/plotly.js/2.27.0/plotly.min.js"></script>
+<style>
+  :root{color-scheme:light;--bg:#ffffff;--surface:#f4f5f7;--line:#d9dce1;--text:#191919;--text2:#5f6368;
+    --n1:#257de0;--n2:#f47230;--n3:#00b894;--n4:#f2a600;--n5:#ee7fac;--n6:#008a17;
+    --r1:#9cc3f0;--r2:#4f93e3;--r3:#16477f;--ok:#0f7b3a;--okbg:#e3f4e9;--warn:#8a5a00;--warnbg:#fdf1d8;--bad:#a8231f;--badbg:#fbe4e3}
+  @media (prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#121212;--surface:#1d1f22;--line:#33363b;--text:#efefef;--text2:#a0a4aa;
+    --n1:#338ced;--n2:#e76624;--n3:#00a888;--n4:#d28e05;--n5:#e24d8b;--n6:#0aac23;
+    --r1:#1f4f86;--r2:#3b86dc;--r3:#a9cdf5;--ok:#6fd393;--okbg:#173524;--warn:#f0c060;--warnbg:#3a2d12;--bad:#f08a86;--badbg:#3d1918}}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
+  header{display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding:12px 16px;border-bottom:1px solid var(--line)}
+  header h1{font-size:17px;margin:0;flex:1 1 220px}
+  header a{color:var(--text2);font-size:13px}
+  .controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+  button,select,input[type=text]{font:inherit;font-size:13px;color:var(--text);background:var(--surface);border:1px solid var(--line);border-radius:6px;padding:5px 10px}
+  button{cursor:pointer} button:hover{border-color:var(--text2)}
+  label{font-size:13px;color:var(--text2);display:inline-flex;gap:5px;align-items:center}
+  main{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(0,1fr);gap:14px;padding:14px 16px}
+  @media (max-width:900px){main{grid-template-columns:1fr}}
+  .card{background:var(--surface);border-radius:8px;padding:12px;min-width:0}
+  .card h2{font-size:14px;margin:0 0 8px}
+  #plot{width:100%;height:560px}
+  #plotVal{width:100%;height:380px}
+  .status{font-size:12.5px;color:var(--text2);padding:0 16px 0}
+  .pill{display:inline-block;font-size:12px;font-weight:600;padding:1px 8px;border-radius:999px}
+  .ok{background:var(--okbg);color:var(--ok)} .warn{background:var(--warnbg);color:var(--warn)} .bad{background:var(--badbg);color:var(--bad)}
+  .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:8px;margin-bottom:10px}
+  .kpi{background:var(--bg);border-radius:6px;padding:8px 10px}
+  .kpi b{display:block;font-size:18px;font-variant-numeric:tabular-nums} .kpi span{font-size:11.5px;color:var(--text2)}
+  .scroll{overflow-x:auto}
+  table{border-collapse:collapse;width:100%;font-size:12.5px}
+  th,td{padding:5px 7px;border-bottom:1px solid var(--line);text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+  th:first-child,td:first-child{text-align:left} th{color:var(--text2);font-weight:600;font-size:11.5px}
+  .sw{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:6px;vertical-align:middle}
+  textarea{width:100%;min-height:150px;font:12.5px ui-monospace,Consolas,monospace;color:var(--text);background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:8px}
+  .legend{display:flex;gap:12px;flex-wrap:wrap;font-size:12px;color:var(--text2);margin-top:6px}
+  .legend i{display:inline-block;width:18px;height:3px;vertical-align:middle;margin-right:5px}
+  .note{font-size:12px;color:var(--text2);margin:6px 0}
+  #valOut{margin-top:10px}
+</style>
+</head>
+<body>
+<header>
+  <h1>Posições relativas 3D <span class="note">(distâncias UWB · MDS + SMACOF · Kalman)</span></h1>
+  <div class="controls">
+    <label>Vista <select id="view"><option value="pos">filtrada (Kalman)</option><option value="raw">bruta (SMACOF)</option></select></label>
+    <label><input type="checkbox" id="trail" checked> rasto</label>
+    <label>Servidor par <input type="text" id="peer" size="24" placeholder="omissão do servidor"></label>
+    <button id="pause">Pausar</button>
+    <button id="reset">Repor referencial</button>
+    <a href="/">← aplicação</a>
+  </div>
+</header>
+<p class="status" id="status">a carregar…</p>
+<main>
+  <section class="card"><h2>Enxame</h2><div id="plot"></div>
+    <div class="legend"><span><i style="background:var(--r1)"></i>resíduo ≤ 2 cm</span><span><i style="background:var(--r2)"></i>2–5 cm</span><span><i style="background:var(--r3)"></i>&gt; 5 cm</span></div>
+    <p class="note">Referencial relativo: menor ID na origem, 2.º em +x, 3.º no plano xy, 4.º com z ≥ 0. O espelho não é observável só com distâncias.</p>
+  </section>
+  <section class="card">
+    <h2>Qualidade</h2>
+    <div class="kpis" id="kpis"></div>
+    <div class="scroll"><table id="nodes"></table></div>
+    <h2 style="margin-top:12px">Arestas</h2>
+    <div class="scroll"><table id="edges"></table></div>
+  </section>
+  <section class="card" style="grid-column:1/-1">
+    <h2>Validação com posições medidas à fita</h2>
+    <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.4fr);gap:14px" id="valGrid">
+      <div>
+        <p class="note">Uma linha por módulo: <code>id x y z</code> em metros, num referencial qualquer (por exemplo, um canto da mesa). Pelo menos 4 módulos a alturas diferentes.</p>
+        <textarea id="truth">1 0.00 0.00 0.00
+2 0.60 0.00 0.00
+3 0.60 0.90 0.30
+4 0.00 0.90 0.15
+5 0.30 0.40 0.60
+6 0.30 1.20 0.00</textarea>
+        <div class="controls" style="margin-top:8px">
+          <label>Usar <select id="valUse"><option value="pos">filtrada</option><option value="raw">bruta</option></select></label>
+          <button id="validate">Validar</button>
+        </div>
+        <div id="valOut"></div>
+      </div>
+      <div><div id="plotVal"></div></div>
+    </div>
+  </section>
+</main>
+<script>
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+const NC = i => css('--n' + (((i - 1) % 6) + 1));
+let paused = false, last = null;
+const fmt = (v, d = 3) => v === null || v === undefined ? '–' : Number(v).toFixed(d);
+const cm = v => v === null || v === undefined ? '–' : (v * 100).toFixed(1);
+document.getElementById('pause').onclick = e => { paused = !paused; e.target.textContent = paused ? 'Retomar' : 'Pausar'; };
+document.getElementById('reset').onclick = () => fetch('/api/live/relpos3d/reset', {method:'POST'});
+const resColor = r => { const a = Math.abs(r || 0); return a <= 0.02 ? css('--r1') : a <= 0.05 ? css('--r2') : css('--r3'); };
+const sceneAxis = t => ({title:t, gridcolor:css('--line'), zerolinecolor:css('--line'), color:css('--text2')});
+const layout3d = rev => ({margin:{l:0,r:0,t:0,b:0}, paper_bgcolor:'rgba(0,0,0,0)', showlegend:false, uirevision:rev,
+  font:{color:css('--text2')}, scene:{aspectmode:'data', bgcolor:'rgba(0,0,0,0)', uirevision:rev,
+  xaxis:sceneAxis('x (m)'), yaxis:sceneAxis('y (m)'), zaxis:sceneAxis('z (m)')}});
+
+function draw(d) {
+  const view = document.getElementById('view').value, showTrail = document.getElementById('trail').checked;
+  const P = {}; d.nodes.forEach(n => P[n.id] = n[view]);
+  const tr = [];
+  d.edges.forEach(e => { if (!P[e.a] || !P[e.b]) return;
+    tr.push({type:'scatter3d', mode:'lines', x:[P[e.a][0], P[e.b][0]], y:[P[e.a][1], P[e.b][1]], z:[P[e.a][2], P[e.b][2]],
+      line:{color:resColor(e.res_m), width:4}, hovertemplate:`${e.a}–${e.b}: ${fmt(e.d_m)} m (resíduo ${cm(e.res_m)} cm)<extra></extra>`}); });
+  if (showTrail && view === 'pos') d.nodes.forEach(n => tr.push({type:'scatter3d', mode:'lines',
+    x:n.trail.map(p => p[0]), y:n.trail.map(p => p[1]), z:n.trail.map(p => p[2]), line:{color:NC(n.id), width:2}, opacity:0.5, hoverinfo:'skip'}));
+  d.nodes.forEach(n => tr.push({type:'scatter3d', mode:'markers+text', x:[P[n.id][0]], y:[P[n.id][1]], z:[P[n.id][2]],
+    text:[String(n.id)], textposition:'top center', textfont:{color:css('--text'), size:13},
+    marker:{size:8, color:NC(n.id), line:{color:css('--bg'), width:2}},
+    hovertemplate:`Nó ${n.id}<br>x %{x:.3f} m · y %{y:.3f} m · z %{z:.3f} m<br>σ ${n.sigma.map(s => (s*100).toFixed(1)).join(' / ')} cm<extra></extra>`}));
+  Plotly.react('plot', tr, layout3d('main'), {displaylogo:false, responsive:true});
+
+  const sv = d.sv;
+  const k = [[cm(d.stress_m) + ' cm', 'stress (resíduo ponderado)'], [d.nodes.length + ' nós', d.edges.length + ' arestas'],
+             [sv.map(v => v.toFixed(2)).join(' / '), 'extensão x / y / z (m)'],
+             [d.planar ? 'quase plana' : '3D', d.planar ? 'z mal determinado' : 'geometria'],
+             [d.missing.length ? d.missing.join(', ') : 'nenhum', 'pares em falta']];
+  document.getElementById('kpis').innerHTML = k.map(x => `<div class="kpi"><b>${x[0]}</b><span>${x[1]}</span></div>`).join('');
+  document.getElementById('nodes').innerHTML = '<tr><th>Nó</th><th>x (m)</th><th>y (m)</th><th>z (m)</th><th>σ máx (cm)</th><th>|v| (cm/s)</th></tr>' +
+    d.nodes.map(n => { const p = n[view]; const v = Math.hypot(...n.vel);
+      return `<tr><td><span class="sw" style="background:${NC(n.id)}"></span>${n.id}</td><td>${fmt(p[0])}</td><td>${fmt(p[1])}</td><td>${fmt(p[2])}</td><td>${(Math.max(...n.sigma)*100).toFixed(1)}</td><td>${(v*100).toFixed(1)}</td></tr>`; }).join('');
+  document.getElementById('edges').innerHTML = '<tr><th>Par</th><th>d (m)</th><th>σ (cm)</th><th>DS-TWR</th><th>uma via</th><th>viés 1-via (cm)</th><th>resíduo (cm)</th><th>n</th></tr>' +
+    d.edges.slice().sort((a, b) => a.a - b.a || a.b - b.b).map(e => `<tr><td>${e.a}–${e.b}</td><td>${fmt(e.d_m)}</td><td>${cm(e.sigma_m)}</td><td>${fmt(e.twr_m)}</td><td>${fmt(e.owr_m)}</td><td>${cm(e.bias_owr_m)}</td><td>${cm(e.res_m)}</td><td>${e.n_twr}+${e.n_owr}</td></tr>`).join('');
+}
+
+async function tick() {
+  if (!paused) {
+    const peer = document.getElementById('peer').value.trim();
+    try {
+      const r = await fetch('/api/live/relpos3d' + (peer ? '?peer=' + encodeURIComponent(peer) : ''));
+      const d = await r.json(); last = d;
+      const st = document.getElementById('status');
+      const pill = d.ok ? (d.planar ? '<span class="pill warn">quase plana</span>' : '<span class="pill ok">ok</span>') : `<span class="pill bad">${d.reason}</span>`;
+      st.innerHTML = `${pill} · ${new Date(d.t * 1000).toLocaleTimeString()} · servidor par: ${d.peer ? (d.peer.url || '–') + ' (' + d.peer.status + ')' : '–'}`;
+      if (d.ok) draw(d);
+    } catch (e) { document.getElementById('status').innerHTML = '<span class="pill bad">sem ligação ao servidor</span>'; }
+  }
+  setTimeout(tick, 500);
+}
+tick();
+
+document.getElementById('validate').onclick = async () => {
+  const truth = {};
+  document.getElementById('truth').value.split('\n').forEach(l => { const p = l.trim().split(/[\s,;]+/);
+    if (p.length >= 4 && !isNaN(parseFloat(p[1]))) truth[parseInt(p[0], 10)] = p.slice(1, 4).map(Number); });
+  const r = await fetch('/api/live/relpos3d/validate', {method:'POST', headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({truth, use:document.getElementById('valUse').value})});
+  const v = await r.json(); const out = document.getElementById('valOut');
+  if (!v.ok) { out.innerHTML = `<span class="pill bad">${v.reason}</span>`; return; }
+  out.innerHTML = `<div class="kpis"><div class="kpi"><b>${cm(v.rmse_m)} cm</b><span>RMSE de posição (${v.n} nós)</span></div>
+      <div class="kpi"><b>${cm(v.max_m)} cm</b><span>maior erro de posição</span></div>
+      <div class="kpi"><b>${cm(v.pair_rmse_m)} cm</b><span>RMSE de distância por par</span></div>
+      <div class="kpi"><b>${v.reflected ? 'sim' : 'não'}</b><span>solução espelhada face à fita</span></div></div>
+    <div class="scroll"><table><tr><th>Nó</th><th>erro (cm)</th></tr>${v.nodes.map(n => `<tr><td><span class="sw" style="background:${NC(n.id)}"></span>${n.id}</td><td>${cm(n.err_m)}</td></tr>`).join('')}</table></div>
+    <div class="scroll" style="margin-top:8px"><table><tr><th>Par</th><th>fita (m)</th><th>medido (m)</th><th>erro (cm)</th><th>erro DS-TWR (cm)</th></tr>
+      ${v.pairs.map(p => `<tr><td>${p.pair}</td><td>${fmt(p.truth_m)}</td><td>${fmt(p.meas_m)}</td><td>${cm(p.err_m)}</td><td>${cm(p.twr_err_m)}</td></tr>`).join('')}</table></div>
+    <p class="note">Guardado em relpos3d_validacoes.jsonl no servidor.</p>`;
+  const tr = [];
+  v.nodes.forEach(n => {
+    tr.push({type:'scatter3d', mode:'lines', x:[n.truth[0], n.est[0]], y:[n.truth[1], n.est[1]], z:[n.truth[2], n.est[2]], line:{color:css('--text2'), width:2}, hoverinfo:'skip'});
+    tr.push({type:'scatter3d', mode:'markers+text', x:[n.truth[0]], y:[n.truth[1]], z:[n.truth[2]], text:[n.id + ' fita'], textposition:'bottom center',
+      textfont:{color:css('--text2'), size:11}, marker:{size:7, color:'rgba(0,0,0,0)', line:{color:NC(n.id), width:3}, symbol:'circle-open'},
+      hovertemplate:`Nó ${n.id} (fita)<extra></extra>`});
+    tr.push({type:'scatter3d', mode:'markers+text', x:[n.est[0]], y:[n.est[1]], z:[n.est[2]], text:[String(n.id)], textposition:'top center',
+      textfont:{color:css('--text'), size:12}, marker:{size:6, color:NC(n.id)}, hovertemplate:`Nó ${n.id} (UWB) erro ${cm(n.err_m)} cm<extra></extra>`});
+  });
+  Plotly.react('plotVal', tr, layout3d('val'), {displaylogo:false, responsive:true});
+};
+
+</script>
+</body>
+</html>

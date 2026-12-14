@@ -171,6 +171,68 @@ body {
     gap: 10px;
 }
 
+/* Botão discreto para ligar/desligar os LEDs físicos dos módulos */
+.btn-led-toggle {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    height: 28px;
+    padding: 0 8px;
+    border-radius: 7px;
+    border: 1px solid rgba(148, 163, 184, 0.25);
+    background: rgba(15, 23, 42, 0.72);
+    color: var(--text-muted);
+    cursor: pointer;
+    transition: border-color 0.16s ease, color 0.16s ease, opacity 0.16s ease, background 0.16s ease;
+    line-height: 1;
+}
+
+.btn-led-toggle:hover {
+    border-color: rgba(148, 163, 184, 0.48);
+    color: var(--text-primary);
+    opacity: 1;
+}
+
+.btn-led-toggle svg {
+    width: 13px;
+    height: 13px;
+    flex: 0 0 auto;
+}
+
+.btn-led-toggle .led-indicator-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    flex: 0 0 auto;
+    background: #475569;
+    transition: background 0.16s ease, box-shadow 0.16s ease;
+}
+
+.btn-led-toggle.is-on {
+    color: #e2e8f0;
+}
+
+.btn-led-toggle.is-on .led-indicator-dot {
+    background: #fbbf24;
+    box-shadow: 0 0 6px rgba(251, 191, 36, 0.65);
+}
+
+.btn-led-toggle.is-off {
+    color: #64748b;
+    opacity: 0.72;
+}
+
+.btn-led-toggle.is-off .led-indicator-dot {
+    background: #475569;
+    box-shadow: none;
+}
+
+.btn-led-toggle.is-busy {
+    opacity: 0.55;
+    pointer-events: none;
+}
+
 .server-status {
     display: flex;
     align-items: center;

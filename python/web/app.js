@@ -529,6 +529,7 @@ function formatStatsStripHtml(values, metricTitle = 'Distância Medida', unit = 
 
 document.addEventListener('DOMContentLoaded', () => {
     detectModulePorts();
+    initModuleLedsState();
     loadCatalog();
 });
 
@@ -2735,6 +2736,8 @@ const LiveState = {
     lastPacketTimes: {},
     syncPeriod_s: 0.5,
     syncPeriod_ms: 500,
+    ledsEnabled: true,
+    ledsGuardUntil: 0,
     tdoaFreqHz: 0.0,
     twrFreqHz: 0.0,
     consoleTimeFormat: 'both',
@@ -2966,6 +2969,14 @@ async function pollLiveStatus() {
         }
         if (badgesNeedUpdate) {
             updateSyncPeriodBadges();
+        }
+
+        // Sincronizar estado dos LEDs dos módulos (ignorando respostas obsoletas durante toggle)
+        if (typeof data.leds_enabled === 'boolean' &&
+            Date.now() >= (LiveState.ledsGuardUntil || 0) &&
+            data.leds_enabled !== LiveState.ledsEnabled) {
+            LiveState.ledsEnabled = data.leds_enabled;
+            updateModuleLedsUI(data.leds_enabled);
         }
 
         // Sincronizar frequências medidas de protocolo
@@ -3704,6 +3715,10 @@ async function sendLiveCommand(cmd, target = 'all') {
             if (res.tdoa_target_freq_hz !== undefined) {
                 LiveState.tdoaTargetFreqHz = res.tdoa_target_freq_hz;
             }
+            if (typeof res.leds_enabled === 'boolean') {
+                LiveState.ledsEnabled = res.leds_enabled;
+                updateModuleLedsUI(res.leds_enabled);
+            }
             updateSyncPeriodBadges();
             if (cmd.startsWith('t ')) {
                 LiveState.t0Epoch = Date.now();
@@ -3790,6 +3805,116 @@ function promptCustomTimedTrial() {
             showToast('Duração inválida. Introduza um número inteiro em segundos.');
         }
     }
+}
+
+function updateModuleLedsUI(enabled) {
+    const isOn = enabled !== false;
+    const btn = document.getElementById('btn-module-leds-toggle');
+    if (btn) {
+        btn.classList.toggle('is-on', isOn);
+        btn.classList.toggle('is-off', !isOn);
+        btn.setAttribute('aria-pressed', isOn ? 'true' : 'false');
+        btn.title = isOn
+            ? 'LEDs dos módulos: ligados (clique para desligar)'
+            : 'LEDs dos módulos: desligados (clique para ligar)';
+    }
+    const cmdBtn = document.getElementById('btn-cmd-module-leds');
+    if (cmdBtn) {
+        cmdBtn.textContent = isOn ? '💡 LEDs: ON' : '💡 LEDs: OFF';
+    }
+}
+
+function getPeerServerBases() {
+    const defaults = ['http://127.0.0.1:8080', 'http://100.88.213.44:8080'];
+    let urls = defaults;
+    try {
+        const raw = localStorage.getItem('swarmloc_server_ctl_v1');
+        if (raw) {
+            const arr = JSON.parse(raw);
+            if (Array.isArray(arr) && arr.length) {
+                urls = arr.map(s => s && s.url).filter(Boolean);
+            }
+        }
+    } catch (e) {}
+    const seen = new Set();
+    const peers = [];
+    for (const u of urls) {
+        try {
+            const parsed = new URL(u, window.location.href);
+            if (parsed.host === window.location.host) continue;
+            const base = parsed.origin;
+            if (!seen.has(base)) {
+                seen.add(base);
+                peers.push(base);
+            }
+        } catch (e) {}
+    }
+    return peers;
+}
+
+async function sendLedCommandToBase(base, cmd, timeoutMs = 2500) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+        const resp = await fetch(`${base}/api/live/command`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ command: cmd, target: 'all' }),
+            signal: ctrl.signal
+        });
+        clearTimeout(timer);
+        if (!resp.ok) return null;
+        return await resp.json();
+    } catch (e) {
+        clearTimeout(timer);
+        return null;
+    }
+}
+
+async function toggleModuleLeds() {
+    const btn = document.getElementById('btn-module-leds-toggle');
+    const nextOn = !LiveState.ledsEnabled;
+    const cmd = nextOn ? 'led on' : 'led off';
+    LiveState.ledsGuardUntil = Date.now() + 3000;
+    if (btn) btn.classList.add('is-busy');
+    try {
+        const peers = getPeerServerBases();
+        const [localRes, ...peerResults] = await Promise.all([
+            sendLedCommandToBase('', cmd, 3000),
+            ...peers.map(b => sendLedCommandToBase(b, cmd, 2500))
+        ]);
+        const allOk = [localRes, ...peerResults].filter(r => r && r.status === 'success');
+        if (allOk.length > 0) {
+            const confirmed = (localRes && localRes.status === 'success' && typeof localRes.leds_enabled === 'boolean')
+                ? localRes.leds_enabled
+                : nextOn;
+            LiveState.ledsEnabled = confirmed;
+            LiveState.ledsGuardUntil = Date.now() + 1800;
+            updateModuleLedsUI(LiveState.ledsEnabled);
+            const totalModules = allOk.reduce((acc, r) => acc + (Array.isArray(r.ports) ? r.ports.length : 0), 0);
+            const suffix = totalModules > 0 ? ` (${totalModules} módulo${totalModules === 1 ? '' : 's'})` : '';
+            showToast(`LEDs dos módulos ${LiveState.ledsEnabled ? 'ligados' : 'desligados'}${suffix}.`);
+        } else {
+            showToast((localRes && localRes.message) || 'Não foi possível alterar os LEDs dos módulos.');
+        }
+    } catch (e) {
+        showToast(`Erro de comunicação: ${e.message}`);
+    } finally {
+        if (btn) btn.classList.remove('is-busy');
+    }
+}
+
+function initModuleLedsState() {
+    updateModuleLedsUI(LiveState.ledsEnabled);
+    fetch('/api/live/status?since_id=999999999', { cache: 'no-store' })
+        .then(r => (r.ok ? r.json() : null))
+        .then(data => {
+            if (data && typeof data.leds_enabled === 'boolean') {
+                LiveState.ledsEnabled = data.leds_enabled;
+                updateModuleLedsUI(data.leds_enabled);
+            }
+        })
+        .catch(() => {});
 }
 
 function confirmResetLiveNodes() {
@@ -3977,7 +4102,10 @@ function updateLiveChartWithMessages(messages) {
             prx_dbm: p.prx_dbm !== undefined ? p.prx_dbm : null,
             fp_dbm: p.fp_dbm !== undefined ? p.fp_dbm : null,
             sync_period_s: (m.sync_period_s !== undefined && m.sync_period_s !== null) ? m.sync_period_s : ((LiveState.syncPeriod_s !== undefined && LiveState.syncPeriod_s !== null) ? LiveState.syncPeriod_s : 0.5),
-            sync_period_ms: (m.sync_period_ms !== undefined && m.sync_period_ms !== null) ? m.sync_period_ms : ((LiveState.syncPeriod_ms !== undefined && LiveState.syncPeriod_ms !== null) ? LiveState.syncPeriod_ms : 500)
+            sync_period_ms: (m.sync_period_ms !== undefined && m.sync_period_ms !== null) ? m.sync_period_ms : ((LiveState.syncPeriod_ms !== undefined && LiveState.syncPeriod_ms !== null) ? LiveState.syncPeriod_ms : 500),
+            // Subslot TDMA do emissor (para a grelha de subslots do gráfico). Preferir mensagem, depois parsed.
+            subslot: (m.subslot !== undefined && m.subslot !== null) ? Number(m.subslot) : ((p.subslot !== undefined && p.subslot !== null) ? Number(p.subslot) : null),
+            slot_idx: (m.slot_idx !== undefined && m.slot_idx !== null) ? Number(m.slot_idx) : ((p.slot_idx !== undefined && p.slot_idx !== null) ? Number(p.slot_idx) : ((m.subslot !== undefined && m.subslot !== null) ? Number(m.subslot) : null))
         };
 
         LiveState.historyBuffer.push(pt);
@@ -4068,6 +4196,7 @@ async function clearLiveChartData() {
 window.initLiveTelemetryView = initLiveTelemetryView;
 window.toggleLiveConnection = toggleLiveConnection;
 window.sendLiveCommand = sendLiveCommand;
+window.toggleModuleLeds = toggleModuleLeds;
 window.executeLiveCustomCommand = executeLiveCustomCommand;
 window.promptClockSyncPeriod = promptClockSyncPeriod;
 window.promptTdoaRateHz = promptTdoaRateHz;
@@ -5285,3 +5414,219 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         }).catch(() => {});
 });
+
+/* ============================================================================
+ * ServerControl — painel on/off com LED de estado dos servidores (PC + Raspi)
+ * ----------------------------------------------------------------------------
+ * LED = estado ao vivo (verde=ativo / vermelho=em baixo / âmbar=a verificar ou
+ * a atuar), obtido pelo browser via GET {url}/api/server/info. Botões Reiniciar
+ * (⟳) e Parar (⏻) chamam POST {url}/api/server/restart|stop. "Ligar" um servidor
+ * totalmente em baixo faz-se pelo terminal (modo leve). URLs editáveis (⚙),
+ * persistidas em localStorage. Funciona para o próprio servidor e, via CORS,
+ * para o outro host.
+ * ========================================================================== */
+(function () {
+    'use strict';
+    const LS_KEY = 'swarmloc_server_ctl_v1';
+    const DEFAULTS = [
+        { id: 'pc', name: 'PC', url: 'http://127.0.0.1:8080' },
+        { id: 'pi', name: 'Raspberry Pi', url: 'http://100.88.213.44:8080' }
+    ];
+
+    function loadConfig() {
+        try {
+            const raw = localStorage.getItem(LS_KEY);
+            if (raw) {
+                const arr = JSON.parse(raw);
+                if (Array.isArray(arr) && arr.length) return arr;
+            }
+        } catch (e) {}
+        return DEFAULTS.map(s => ({ ...s }));
+    }
+    function saveConfig(cfg) {
+        try { localStorage.setItem(LS_KEY, JSON.stringify(cfg)); } catch (e) {}
+    }
+
+    function stripTrailSlash(u) { return (u || '').replace(/\/+$/, ''); }
+    function isSelf(url) {
+        try {
+            const a = new URL(url, window.location.href);
+            return a.host === window.location.host;
+        } catch (e) { return false; }
+    }
+
+    async function fetchInfo(url, timeoutMs) {
+        const ctrl = new AbortController();
+        const t = setTimeout(() => ctrl.abort(), timeoutMs || 2500);
+        try {
+            const r = await fetch(stripTrailSlash(url) + '/api/server/info', {
+                method: 'GET', cache: 'no-store', signal: ctrl.signal
+            });
+            clearTimeout(t);
+            if (!r.ok) return null;
+            return await r.json();
+        } catch (e) { clearTimeout(t); return null; }
+    }
+
+    async function postAction(url, action) {
+        // POST "simples" (sem cabeçalhos/corpo) para evitar preflight; resposta pode
+        // perder-se se for o próprio servidor a sair — o LED reflete pelo polling.
+        try {
+            await fetch(stripTrailSlash(url) + '/api/server/' + action, {
+                method: 'POST', cache: 'no-store', keepalive: true
+            });
+        } catch (e) {}
+    }
+
+    const ServerControl = {
+        cfg: [],
+        state: {}, // id -> {status:'up'|'down'|'checking'|'busy', info, busyUntil}
+        timer: null,
+
+        init() {
+            this.container = document.getElementById('server-control-panel');
+            if (!this.container) return;
+            this.injectStyle();
+            this.cfg = loadConfig();
+            this.cfg.forEach(s => { this.state[s.id] = { status: 'checking', info: null, busyUntil: 0 }; });
+            this.render();
+            this.pollAll();
+            this.timer = setInterval(() => this.pollAll(), 4000);
+        },
+
+        injectStyle() {
+            if (document.getElementById('server-ctl-style')) return;
+            const st = document.createElement('style');
+            st.id = 'server-ctl-style';
+            st.textContent = `
+            .server-control-panel{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+            .srv-chip{display:inline-flex;align-items:center;gap:6px;padding:3px 7px;border-radius:7px;
+                background:rgba(15,23,42,0.75);border:1px solid rgba(148,163,184,0.25);font-size:11px;line-height:1}
+            .srv-led{width:9px;height:9px;border-radius:50%;flex:0 0 auto;background:#64748b;box-shadow:0 0 0 rgba(0,0,0,0)}
+            .srv-led.up{background:#34d399;box-shadow:0 0 7px #34d399}
+            .srv-led.down{background:#fb7185;box-shadow:0 0 7px #fb7185}
+            .srv-led.checking{background:#fbbf24;box-shadow:0 0 6px #fbbf24;animation:srvpulse 1s ease-in-out infinite}
+            .srv-led.busy{background:#fbbf24;box-shadow:0 0 8px #fbbf24;animation:srvpulse .7s ease-in-out infinite}
+            @keyframes srvpulse{0%,100%{opacity:1}50%{opacity:.35}}
+            .srv-name{font-weight:700;color:var(--text,#e2e8f0);letter-spacing:.2px}
+            .srv-sub{color:var(--text-muted,#94a3b8);font-size:9.5px;font-weight:600}
+            .srv-btn{display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;border-radius:5px;
+                cursor:pointer;border:1px solid rgba(148,163,184,0.35);background:rgba(2,6,23,0.6);color:#cbd5e1;
+                font-size:12px;padding:0;line-height:1}
+            .srv-btn:hover{border-color:rgba(56,189,248,0.6);color:#38bdf8}
+            .srv-btn.stop:hover{border-color:rgba(251,113,133,0.7);color:#fb7185}
+            .srv-btn[disabled]{opacity:.4;cursor:default}
+            .srv-gear{cursor:pointer;color:#64748b;font-size:12px;background:none;border:none;padding:2px}
+            .srv-gear:hover{color:#38bdf8}
+            `;
+            document.head.appendChild(st);
+        },
+
+        render() {
+            if (!this.container) return;
+            const parts = this.cfg.map(s => {
+                const st = this.state[s.id] || { status: 'checking' };
+                const self = isSelf(s.url);
+                const info = st.info;
+                let sub = '';
+                if (st.status === 'up' && info) {
+                    const up = (info.uptime_s != null) ? this.fmtUptime(info.uptime_s) : '';
+                    sub = `${info.hostname || ''}${up ? ' · ' + up : ''}`;
+                } else if (st.status === 'down') sub = 'em baixo';
+                else if (st.status === 'busy') sub = 'a atuar…';
+                else sub = 'a verificar…';
+                const busy = (st.status === 'busy');
+                const title = `${s.name} — ${s.url}${self ? ' (este)' : ''}` + (info ? `\nrole=${info.role} pid=${info.pid} systemd=${info.systemd}` : '');
+                return `<span class="srv-chip" title="${title.replace(/"/g, '&quot;')}">
+                    <span class="srv-led ${st.status}"></span>
+                    <span class="srv-name">${s.name}${self ? ' <span class="srv-sub">(este)</span>' : ''}</span>
+                    <span class="srv-sub">${sub}</span>
+                    <button class="srv-btn restart" data-act="restart" data-id="${s.id}" title="Reiniciar o servidor ${s.name}" ${busy ? 'disabled' : ''}>⟳</button>
+                    <button class="srv-btn stop" data-act="stop" data-id="${s.id}" title="Desligar o servidor ${s.name}" ${busy ? 'disabled' : ''}>⏻</button>
+                </span>`;
+            }).join('');
+            this.container.innerHTML = parts + `<button class="srv-gear" id="srv-gear-btn" title="Editar endereços dos servidores">⚙</button>`;
+            this.container.querySelectorAll('.srv-btn').forEach(b => {
+                b.addEventListener('click', () => this.onAction(b.getAttribute('data-id'), b.getAttribute('data-act')));
+            });
+            const gear = document.getElementById('srv-gear-btn');
+            if (gear) gear.addEventListener('click', () => this.editUrls());
+        },
+
+        fmtUptime(s) {
+            s = Math.max(0, Math.floor(Number(s) || 0));
+            if (s < 60) return s + 's';
+            if (s < 3600) return Math.floor(s / 60) + 'm' + (s % 60) + 's';
+            const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60);
+            return h + 'h' + m + 'm';
+        },
+
+        async pollAll() {
+            const now = Date.now();
+            await Promise.all(this.cfg.map(async s => {
+                const st = this.state[s.id];
+                if (st && st.status === 'busy' && now < st.busyUntil) return; // não atropelar janela de ação
+                const info = await fetchInfo(s.url, 2500);
+                const cur = this.state[s.id] || {};
+                this.state[s.id] = {
+                    status: info ? 'up' : 'down',
+                    info: info || cur.info,
+                    busyUntil: 0
+                };
+            }));
+            this.render();
+        },
+
+        onAction(id, act) {
+            const s = this.cfg.find(x => x.id === id);
+            if (!s) return;
+            const self = isSelf(s.url);
+            const verb = act === 'stop' ? 'DESLIGAR' : 'REINICIAR';
+            let msg = `${verb} o servidor ${s.name} (${s.url})?`;
+            if (act === 'stop' && self) msg += '\n\nÉ este servidor que serve esta página — a vista vai deixar de responder. Para o voltar a ligar usa o terminal.';
+            if (act === 'stop' && !self) msg += '\n\nPara o voltar a ligar usa o terminal nesse host (modo leve).';
+            if (!window.confirm(msg)) return;
+
+            this.state[id] = { status: 'busy', info: this.state[id] && this.state[id].info, busyUntil: Date.now() + (act === 'restart' ? 12000 : 4000) };
+            this.render();
+            postAction(s.url, act);
+
+            if (act === 'stop') {
+                // Reavaliar após a saída do processo
+                setTimeout(() => { this.state[id].busyUntil = 0; this.pollAll(); }, 1500);
+            } else {
+                // Reiniciar: tentar várias vezes até voltar a responder (~2 + 1.6s de arranque)
+                let tries = 0;
+                const probe = async () => {
+                    tries++;
+                    const info = await fetchInfo(s.url, 2000);
+                    if (info) { this.state[id] = { status: 'up', info, busyUntil: 0 }; this.render(); return; }
+                    if (tries < 8) setTimeout(probe, 1500);
+                    else { this.state[id].busyUntil = 0; this.pollAll(); }
+                };
+                setTimeout(probe, 2500);
+            }
+        },
+
+        editUrls() {
+            const next = this.cfg.map(s => ({ ...s }));
+            for (const s of next) {
+                const v = window.prompt(`Endereço do servidor "${s.name}" (base URL):`, s.url);
+                if (v === null) return; // cancelado
+                s.url = stripTrailSlash(v.trim()) || s.url;
+            }
+            this.cfg = next;
+            saveConfig(this.cfg);
+            this.cfg.forEach(s => { if (!this.state[s.id]) this.state[s.id] = { status: 'checking' }; });
+            this.render();
+            this.pollAll();
+        }
+    };
+
+    window.ServerControl = ServerControl;
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', () => ServerControl.init());
+    } else {
+        ServerControl.init();
+    }
+})();

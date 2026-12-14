@@ -2001,6 +2001,8 @@ class LiveTelemetryEngine:
         self.sync_period_ms = 500
         self.twr_freq_hz = 2.0
         self.tdoa_target_freq_hz = 0.0  # 0.0 = Taxa máxima física (~550 Hz)
+        self.leds_enabled = True
+        self.node_leds = {}  # {node_id: bool}
         self.t0_epoch = None
         self.session_recording = False
         self.session_file = None
@@ -2418,6 +2420,7 @@ class LiveTelemetryEngine:
 
         is_k_cmd = bool(re.match(r"^(?:k|sync)\b", cmd_text, re.I))
         is_f_cmd = bool(re.match(r"^(?:f|freq|rate)\b", cmd_text, re.I))
+        m_led = re.match(r"^led(?:\s*=?\s*(on|off|toggle|status|1|0))?$", cmd_text, re.I)
 
         with self.lock:
             ports_to_write = []
@@ -2452,6 +2455,43 @@ class LiveTelemetryEngine:
                         ports_sent.append(p)
                     except Exception as e:
                         print(f"[TELEMETRIA] Erro ao enviar comando para {p}: {e}")
+
+            # Fallback momentâneo para comando LED quando a telemetria Live não está ligada
+            if m_led and target == "all" and not ports_to_write:
+                avail = self.get_available_ports()
+                jlink_devs = [p["port"] for p in avail if p.get("is_jlink")]
+                fallback_devs = jlink_devs if jlink_devs else [p["port"] for p in avail]
+                for dev in fallback_devs:
+                    ser = None
+                    try:
+                        import serial
+                        ser = serial.Serial()
+                        ser.port = dev
+                        ser.baudrate = self.baudrate
+                        ser.timeout = 0.3
+                        ser.dtr = False
+                        ser.rts = False
+                        ser.open()
+                        ser.write(raw_cmd)
+                        ser.flush()
+                        ports_sent.append(dev)
+                    except Exception as e:
+                        print(f"[TELEMETRIA] Erro ao enviar comando LED para {dev}: {e}")
+                    finally:
+                        if ser and ser.is_open:
+                            try:
+                                ser.close()
+                            except Exception:
+                                pass
+                if not ports_sent:
+                    return {
+                        "status": "error",
+                        "message": "Nenhum módulo conectado para controlar os LEDs.",
+                        "command": cmd_text,
+                        "ports": [],
+                        "target": target,
+                        "leds_enabled": self.leds_enabled
+                    }
 
         dest_name = "Todos os Módulos" if target == "all" else (f"Master ({', '.join(ports_sent)})" if target == "master" else target)
         self.add_system_log(f"> [CMD] '{cmd_text}' enviado para {dest_name}", msg_type="cmd")
@@ -2491,6 +2531,27 @@ class LiveTelemetryEngine:
             else:
                 self.tdoa_target_freq_hz = float(val_str)
 
+        # Atualizar estado esperado dos LEDs dos módulos
+        if m_led:
+            led_arg = (m_led.group(1) or "").lower()
+            with self.lock:
+                if led_arg in ("on", "1"):
+                    self.leds_enabled = True
+                    for k in list(self.node_leds.keys()):
+                        self.node_leds[k] = True
+                elif led_arg in ("off", "0"):
+                    self.leds_enabled = False
+                    for k in list(self.node_leds.keys()):
+                        self.node_leds[k] = False
+                elif led_arg == "toggle":
+                    self.leds_enabled = not self.leds_enabled
+                    for k in list(self.node_leds.keys()):
+                        self.node_leds[k] = self.leds_enabled
+        elif cmd_text.lower() == "r":
+            with self.lock:
+                self.leds_enabled = True
+                self.node_leds.clear()
+
         return {
             "status": "success",
             "command": cmd_text,
@@ -2499,7 +2560,8 @@ class LiveTelemetryEngine:
             "sync_period_s": self.sync_period_s,
             "sync_period_ms": self.sync_period_ms,
             "sync_freq_hz": getattr(self, "twr_freq_hz", 2.0),
-            "tdoa_target_freq_hz": getattr(self, "tdoa_target_freq_hz", 0.0)
+            "tdoa_target_freq_hz": getattr(self, "tdoa_target_freq_hz", 0.0),
+            "leds_enabled": self.leds_enabled
         }
 
     def add_system_log(self, text, msg_type="system"):
@@ -4183,6 +4245,15 @@ class LiveTelemetryEngine:
                         mod["role"] = "Slave"
                 return {"type": "swarm_role", "current_master": curr_id, "next_master": self.master_rotation["next_master_id"]}
 
+        # 0.5 Estado dos LEDs físicos reportado pelo firmware
+        m_led_resp = re.search(r"\[SWARMLOC:LED\]\s+NODE:0x([0-9A-Fa-f]+)\s+LEDS:(ON|OFF)", line, re.I)
+        if m_led_resp:
+            led_nid = m_led_resp.group(1).upper().zfill(4)
+            led_on = m_led_resp.group(2).upper() == "ON"
+            self.node_leds[led_nid] = led_on
+            self.leds_enabled = any(self.node_leds.values())
+            return {"type": "led", "node_id": led_nid, "leds_enabled": led_on}
+
         # 1. Identificação de nó
         m_id = re.search(r"\[SWARMLOC:ID\]\s+NODE:0x([0-9A-Fa-f]+)\s+ROLE:([A-Za-z]+)", line)
         if not m_id:
@@ -4912,6 +4983,8 @@ class LiveTelemetryEngine:
                 "sync_period_ms": self.sync_period_ms,
                 "sync_freq_hz": getattr(self, "twr_freq_hz", 2.0),
                 "tdoa_target_freq_hz": getattr(self, "tdoa_target_freq_hz", 0.0),
+                "leds_enabled": getattr(self, "leds_enabled", True),
+                "node_leds": dict(getattr(self, "node_leds", {})),
                 "tdoa_freq_hz": min(radio_phy_freq_hz or tdoa_obs_hz or 0.0, 2500.0),
                 "twr_freq_hz": (min(twr_obs_hz, 150.0) if twr_obs_hz else 0.0),
                 "f_phy_configured_hz": f_phy_configured_hz,
@@ -4938,6 +5011,28 @@ class LiveTelemetryEngine:
             }
 
 GLOBAL_TELEMETRY_ENGINE = LiveTelemetryEngine()
+
+# ---------------------------------------------------------------------------
+# Posicoes relativas 3D (relpos3d.py): fusao de distancias por par, MDS + SMACOF
+# ponderado, Procrustes e Kalman por no. O servidor do PC junta as arestas do Pi.
+# ---------------------------------------------------------------------------
+from relpos3d import RelPos3D
+
+
+def _relpos_messages():
+    with GLOBAL_TELEMETRY_ENGINE.lock:
+        return list(GLOBAL_TELEMETRY_ENGINE.messages)
+
+
+def _relpos_default_peer():
+    env = os.environ.get("SWARMLOC_RELPOS_PEER")
+    if env is not None:
+        return env
+    return "http://100.88.213.44:8080" if _server_role() == "pc" else ""
+
+
+RELPOS3D = RelPos3D(_relpos_messages)
+RELPOS3D_VALIDATION_LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "relpos3d_validacoes.jsonl")
 
 # =============================================================================
 # 4. SERVIDOR HTTP REST E SERVIÇO DE FICHEIROS ESTÁTICOS
@@ -5240,8 +5335,94 @@ def get_documentation_roots():
     return roots
 
 
+# ============================================================================
+# Controlo do processo do servidor (painel on/off + LED de estado no web app)
+# ----------------------------------------------------------------------------
+# Endpoints: GET /api/server/info, POST /api/server/stop, POST /api/server/restart.
+# 'stop' = saída limpa (exit 0): no Pi sob systemd (Restart=on-failure) fica em
+# baixo; no PC (shell sem relançamento) fica em baixo. 'restart' = sob systemd
+# sai com código de falha para o systemd relançar; caso contrário relança um
+# filho destacado após o pai libertar a porta.
+# ============================================================================
+SERVER_START_EPOCH = time.time()
+
+
+def _server_role():
+    if os.name == "nt":
+        return "pc"
+    if sys.platform.startswith("linux"):
+        return "raspi"
+    return "host"
+
+
+def _server_info():
+    now = time.time()
+    return {
+        "status": "ok",
+        "role": _server_role(),
+        "hostname": socket.gethostname(),
+        "pid": os.getpid(),
+        "platform": sys.platform,
+        "python": sys.version.split()[0],
+        "started_epoch": SERVER_START_EPOCH,
+        "uptime_s": round(now - SERVER_START_EPOCH, 1),
+        "systemd": bool(os.environ.get("INVOCATION_ID")),
+        "time": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+
+
+def _restart_server_process():
+    # Pi sob systemd: sair com código de falha -> systemd (Restart=on-failure) relança.
+    if os.name != "nt" and os.environ.get("INVOCATION_ID"):
+        os._exit(3)
+    # Caso geral: relançar o servidor com um shim que espera o pai libertar a
+    # porta :8080 (sleep) e só depois arranca.
+    try:
+        py = sys.executable
+        script = os.path.abspath(__file__)
+        args = list(sys.argv[1:])
+        cwd = os.getcwd()
+        shim_src = (
+            "import time, os, sys\n"
+            "time.sleep(2.0)\n"
+            "os.chdir(%r)\n"
+            "os.execv(%r, [%r, %r] + %r)\n"
+        ) % (cwd, py, py, script, args)
+        if os.name == "nt":
+            # Sob o Job Object do Traycer, um filho normal (mesmo DETACHED) é morto
+            # quando o pai sai. Lançar via WMI (Win32_Process.Create) cria o processo
+            # sob o WmiPrvSE, FORA do job, por isso sobrevive.
+            import tempfile
+            shim_path = os.path.join(tempfile.gettempdir(), "swarmloc_relaunch.py")
+            with open(shim_path, "w", encoding="utf-8") as fh:
+                fh.write(shim_src)
+            cmdline = '"%s" "%s"' % (py, shim_path)
+            ps = (
+                "Invoke-CimMethod -ClassName Win32_Process -MethodName Create "
+                "-Arguments @{CommandLine='%s'} | Out-Null"
+            ) % cmdline.replace("'", "''")
+            subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+                timeout=15, capture_output=True
+            )
+        else:
+            subprocess.Popen([py, "-c", shim_src], close_fds=True, start_new_session=True)
+    except Exception:
+        pass
+    os._exit(0)
+
+
 class SwarmLocHttpHandler(http.server.BaseHTTPRequestHandler):
     """Handler HTTP para servir a aplicação Web científica e API REST enriquecida."""
+
+    def do_OPTIONS(self):
+        # Preflight CORS para controlo cross-origin (painel do PC a comandar o Pi e vice-versa)
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     def log_message(self, format, *args):
         # Silenciar logs ruidosos para manter terminal legível
@@ -5492,6 +5673,11 @@ class SwarmLocHttpHandler(http.server.BaseHTTPRequestHandler):
             })
             return
 
+        # 6.45. API REST: Info do próprio servidor (LED de estado do painel on/off)
+        if path == "/api/server/info":
+            self.send_json_response(_server_info())
+            return
+
         # 6.5. API REST: Telemetria e Estado em Tempo Real
         if path == "/api/live/status":
             query = urllib.parse.parse_qs(url.query)
@@ -5507,6 +5693,16 @@ class SwarmLocHttpHandler(http.server.BaseHTTPRequestHandler):
         # 6.51. API REST: Monitorização UWB — agregado leve, só de leitura (página Live)
         if path == "/api/live/uwb_monitor":
             self.send_json_response(GLOBAL_TELEMETRY_ENGINE._build_uwb_monitor())
+            return
+
+        # Posicoes relativas 3D: arestas locais (para o servidor par) e solucao completa
+        if path == "/api/live/relpos3d/edges":
+            self.send_json_response({"role": _server_role(), "t": time.time(), "edges": RELPOS3D.local_edges()})
+            return
+        if path == "/api/live/relpos3d":
+            qs = urllib.parse.parse_qs(url.query)
+            peer = qs["peer"][0] if "peer" in qs else _relpos_default_peer()
+            self.send_json_response(RELPOS3D.update(peer_url=peer))
             return
 
         # 6.55. API REST: Captura Silenciosa da UART — estado, listagem e download
@@ -5649,6 +5845,47 @@ class SwarmLocHttpHandler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         url = urllib.parse.urlparse(self.path)
         path = url.path
+
+        # 0.00 API REST: Controlo do processo do servidor (painel on/off)
+        if path == "/api/server/stop":
+            self.send_json_response({"status": "ok", "action": "stop", "role": _server_role(), "pid": os.getpid()})
+            try:
+                self.wfile.flush()
+            except Exception:
+                pass
+            threading.Timer(0.4, lambda: os._exit(0)).start()
+            return
+
+        if path in ("/api/live/relpos3d/validate", "/api/live/relpos3d/reset"):
+            content_length = int(self.headers.get("Content-Length", 0))
+            body = self.rfile.read(content_length) if content_length > 0 else b"{}"
+            try:
+                payload = json.loads(body.decode("utf-8") or "{}")
+            except Exception:
+                payload = {}
+            if path.endswith("/reset"):
+                with RELPOS3D.lock:
+                    RELPOS3D.reset()
+                self.send_json_response({"status": "ok"})
+                return
+            res = RELPOS3D.validate(payload.get("truth") or {}, use=payload.get("use", "pos"))
+            if res.get("ok"):
+                try:
+                    with open(RELPOS3D_VALIDATION_LOG, "a", encoding="utf-8") as fh:
+                        fh.write(json.dumps(dict(res, truth=payload.get("truth"), saved_at=time.time())) + "\n")
+                except Exception:
+                    pass
+            self.send_json_response(res)
+            return
+
+        if path == "/api/server/restart":
+            self.send_json_response({"status": "ok", "action": "restart", "role": _server_role(), "pid": os.getpid()})
+            try:
+                self.wfile.flush()
+            except Exception:
+                pass
+            threading.Timer(0.4, _restart_server_process).start()
+            return
 
         # 0.0 API REST: Atualizar Documentacao Interativa Doxygen + Graphviz AST Flow
         if path == "/api/docs/update":
