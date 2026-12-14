@@ -529,6 +529,7 @@ function formatStatsStripHtml(values, metricTitle = 'Distância Medida', unit = 
 
 document.addEventListener('DOMContentLoaded', () => {
     detectModulePorts();
+    initModuleLedsState();
     loadCatalog();
 });
 
@@ -2735,6 +2736,8 @@ const LiveState = {
     lastPacketTimes: {},
     syncPeriod_s: 0.5,
     syncPeriod_ms: 500,
+    ledsEnabled: true,
+    ledsGuardUntil: 0,
     tdoaFreqHz: 0.0,
     twrFreqHz: 0.0,
     consoleTimeFormat: 'both',
@@ -2966,6 +2969,14 @@ async function pollLiveStatus() {
         }
         if (badgesNeedUpdate) {
             updateSyncPeriodBadges();
+        }
+
+        // Sincronizar estado dos LEDs dos módulos (ignorando respostas obsoletas durante toggle)
+        if (typeof data.leds_enabled === 'boolean' &&
+            Date.now() >= (LiveState.ledsGuardUntil || 0) &&
+            data.leds_enabled !== LiveState.ledsEnabled) {
+            LiveState.ledsEnabled = data.leds_enabled;
+            updateModuleLedsUI(data.leds_enabled);
         }
 
         // Sincronizar frequências medidas de protocolo
@@ -3704,6 +3715,10 @@ async function sendLiveCommand(cmd, target = 'all') {
             if (res.tdoa_target_freq_hz !== undefined) {
                 LiveState.tdoaTargetFreqHz = res.tdoa_target_freq_hz;
             }
+            if (typeof res.leds_enabled === 'boolean') {
+                LiveState.ledsEnabled = res.leds_enabled;
+                updateModuleLedsUI(res.leds_enabled);
+            }
             updateSyncPeriodBadges();
             if (cmd.startsWith('t ')) {
                 LiveState.t0Epoch = Date.now();
@@ -3790,6 +3805,116 @@ function promptCustomTimedTrial() {
             showToast('Duração inválida. Introduza um número inteiro em segundos.');
         }
     }
+}
+
+function updateModuleLedsUI(enabled) {
+    const isOn = enabled !== false;
+    const btn = document.getElementById('btn-module-leds-toggle');
+    if (btn) {
+        btn.classList.toggle('is-on', isOn);
+        btn.classList.toggle('is-off', !isOn);
+        btn.setAttribute('aria-pressed', isOn ? 'true' : 'false');
+        btn.title = isOn
+            ? 'LEDs dos módulos: ligados (clique para desligar)'
+            : 'LEDs dos módulos: desligados (clique para ligar)';
+    }
+    const cmdBtn = document.getElementById('btn-cmd-module-leds');
+    if (cmdBtn) {
+        cmdBtn.textContent = isOn ? '💡 LEDs: ON' : '💡 LEDs: OFF';
+    }
+}
+
+function getPeerServerBases() {
+    const defaults = ['http://127.0.0.1:8080', 'http://100.88.213.44:8080'];
+    let urls = defaults;
+    try {
+        const raw = localStorage.getItem('swarmloc_server_ctl_v1');
+        if (raw) {
+            const arr = JSON.parse(raw);
+            if (Array.isArray(arr) && arr.length) {
+                urls = arr.map(s => s && s.url).filter(Boolean);
+            }
+        }
+    } catch (e) {}
+    const seen = new Set();
+    const peers = [];
+    for (const u of urls) {
+        try {
+            const parsed = new URL(u, window.location.href);
+            if (parsed.host === window.location.host) continue;
+            const base = parsed.origin;
+            if (!seen.has(base)) {
+                seen.add(base);
+                peers.push(base);
+            }
+        } catch (e) {}
+    }
+    return peers;
+}
+
+async function sendLedCommandToBase(base, cmd, timeoutMs = 2500) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+        const resp = await fetch(`${base}/api/live/command`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ command: cmd, target: 'all' }),
+            signal: ctrl.signal
+        });
+        clearTimeout(timer);
+        if (!resp.ok) return null;
+        return await resp.json();
+    } catch (e) {
+        clearTimeout(timer);
+        return null;
+    }
+}
+
+async function toggleModuleLeds() {
+    const btn = document.getElementById('btn-module-leds-toggle');
+    const nextOn = !LiveState.ledsEnabled;
+    const cmd = nextOn ? 'led on' : 'led off';
+    LiveState.ledsGuardUntil = Date.now() + 3000;
+    if (btn) btn.classList.add('is-busy');
+    try {
+        const peers = getPeerServerBases();
+        const [localRes, ...peerResults] = await Promise.all([
+            sendLedCommandToBase('', cmd, 3000),
+            ...peers.map(b => sendLedCommandToBase(b, cmd, 2500))
+        ]);
+        const allOk = [localRes, ...peerResults].filter(r => r && r.status === 'success');
+        if (allOk.length > 0) {
+            const confirmed = (localRes && localRes.status === 'success' && typeof localRes.leds_enabled === 'boolean')
+                ? localRes.leds_enabled
+                : nextOn;
+            LiveState.ledsEnabled = confirmed;
+            LiveState.ledsGuardUntil = Date.now() + 1800;
+            updateModuleLedsUI(LiveState.ledsEnabled);
+            const totalModules = allOk.reduce((acc, r) => acc + (Array.isArray(r.ports) ? r.ports.length : 0), 0);
+            const suffix = totalModules > 0 ? ` (${totalModules} módulo${totalModules === 1 ? '' : 's'})` : '';
+            showToast(`LEDs dos módulos ${LiveState.ledsEnabled ? 'ligados' : 'desligados'}${suffix}.`);
+        } else {
+            showToast((localRes && localRes.message) || 'Não foi possível alterar os LEDs dos módulos.');
+        }
+    } catch (e) {
+        showToast(`Erro de comunicação: ${e.message}`);
+    } finally {
+        if (btn) btn.classList.remove('is-busy');
+    }
+}
+
+function initModuleLedsState() {
+    updateModuleLedsUI(LiveState.ledsEnabled);
+    fetch('/api/live/status?since_id=999999999', { cache: 'no-store' })
+        .then(r => (r.ok ? r.json() : null))
+        .then(data => {
+            if (data && typeof data.leds_enabled === 'boolean') {
+                LiveState.ledsEnabled = data.leds_enabled;
+                updateModuleLedsUI(data.leds_enabled);
+            }
+        })
+        .catch(() => {});
 }
 
 function confirmResetLiveNodes() {
@@ -4071,6 +4196,7 @@ async function clearLiveChartData() {
 window.initLiveTelemetryView = initLiveTelemetryView;
 window.toggleLiveConnection = toggleLiveConnection;
 window.sendLiveCommand = sendLiveCommand;
+window.toggleModuleLeds = toggleModuleLeds;
 window.executeLiveCustomCommand = executeLiveCustomCommand;
 window.promptClockSyncPeriod = promptClockSyncPeriod;
 window.promptTdoaRateHz = promptTdoaRateHz;

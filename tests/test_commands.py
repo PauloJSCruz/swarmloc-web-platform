@@ -216,6 +216,47 @@ class TestSwarmLocCommands(unittest.TestCase):
         for ser in [self.ser_master, self.ser_slave2, self.ser_slave3, self.ser_slave4]:
             self.assertEqual(ser.written_bytes, b"r\r\n")
 
+    def test_command_leds_on_off_toggle_and_feedback(self):
+        """Testa o controlo remoto dos LEDs físicos dos módulos ('led off', 'led on', 'led toggle') e parsing de [SWARMLOC:LED]."""
+        self.assertTrue(self.engine.get_status()["leds_enabled"])
+
+        res_off = self.engine.send_command("led off", target="all")
+        self.assertEqual(res_off["status"], "success")
+        self.assertFalse(res_off["leds_enabled"])
+        self.assertFalse(self.engine.get_status()["leds_enabled"])
+        for ser in [self.ser_master, self.ser_slave2, self.ser_slave3, self.ser_slave4]:
+            self.assertEqual(ser.written_bytes, b"led off\r\n")
+
+        # Confirmacao assincrona dos modulos nao deve causar flicker
+        self.engine._process_line("COM4", "[SWARMLOC:LED] NODE:0x0001 LEDS:OFF")
+        self.engine._process_line("COM5", "[SWARMLOC:LED] NODE:0x0002 LEDS:OFF")
+        st_off = self.engine.get_status()
+        self.assertFalse(st_off["leds_enabled"])
+        self.assertEqual(st_off["node_leds"].get("0001"), False)
+        self.assertEqual(st_off["node_leds"].get("0002"), False)
+
+        # Toggle volta a ligar
+        for ser in [self.ser_master, self.ser_slave2, self.ser_slave3, self.ser_slave4]:
+            ser.written_bytes.clear()
+        res_tog = self.engine.send_command("led toggle", target="all")
+        self.assertEqual(res_tog["status"], "success")
+        self.assertTrue(res_tog["leds_enabled"])
+        for ser in [self.ser_master, self.ser_slave2, self.ser_slave3, self.ser_slave4]:
+            self.assertEqual(ser.written_bytes, b"led toggle\r\n")
+
+        # Desligar e depois enviar 'r' (reset NVIC) deve repor estado esperado como ON
+        self.engine.send_command("led off", target="all")
+        self.assertFalse(self.engine.get_status()["leds_enabled"])
+        self.engine.send_command("r", target="all")
+        self.assertTrue(self.engine.get_status()["leds_enabled"])
+
+        # Sem portas ativas nem portas disponiveis, comando led devolve erro claro
+        self.engine.active_serials.clear()
+        self.engine.get_available_ports = lambda: []
+        res_none = self.engine.send_command("led off", target="all")
+        self.assertEqual(res_none["status"], "error")
+        self.assertEqual(res_none["ports"], [])
+
     def test_tdoa_beacon_distance_parsing(self):
         """
         Testa o parsing de beacons TDoA recebidos nos escravos e a extração

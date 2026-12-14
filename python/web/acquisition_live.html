@@ -94,10 +94,28 @@
   .chips{display:flex;flex-wrap:wrap;gap:6px;margin:4px 0 8px}
   .chip{font-size:11.5px;padding:3px 9px;border-radius:999px;border:1px solid var(--line);background:var(--panel2)}
   ul.obs{margin:6px 0 0;padding-left:18px;font-size:12px;color:var(--muted)} ul.obs li{margin:2px 0}
+  .top-row{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:10px}
+  .led-btn{display:inline-flex;align-items:center;justify-content:center;gap:5px;height:26px;padding:0 8px;border-radius:7px;border:1px solid var(--line);background:var(--panel2);color:var(--muted);cursor:pointer;line-height:1;transition:border-color .15s,color .15s,opacity .15s}
+  .led-btn:hover{border-color:color-mix(in srgb,var(--txt) 32%,transparent);color:var(--txt);opacity:1}
+  .led-btn svg{width:13px;height:13px;flex:0 0 auto}
+  .led-btn .ldot{width:6px;height:6px;border-radius:50%;background:var(--na);flex:0 0 auto;transition:background .15s,box-shadow .15s}
+  .led-btn.is-on{color:var(--txt)}
+  .led-btn.is-on .ldot{background:var(--warn);box-shadow:0 0 6px color-mix(in srgb,var(--warn) 70%,transparent)}
+  .led-btn.is-off{color:var(--na);opacity:.72}
+  .led-btn.is-busy{opacity:.5;pointer-events:none}
 </style>
 </head>
 <body>
-  <a href="/" style="display:inline-flex;align-items:center;gap:6px;color:var(--accent2);text-decoration:none;font-size:12.5px;font-weight:650;margin-bottom:10px">← Voltar à página principal</a>
+  <div class="top-row">
+    <a href="/" style="display:inline-flex;align-items:center;gap:6px;color:var(--accent2);text-decoration:none;font-size:12.5px;font-weight:650">← Voltar à página principal</a>
+    <button id="btnModuleLeds" class="led-btn is-on" type="button" aria-pressed="true" aria-label="Alternar LEDs dos módulos" title="LEDs dos módulos: ligados (clique para desligar)">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M9 18h6"></path><path d="M10 22h4"></path>
+        <path d="M12 2a7 7 0 0 0-4 12.74V16a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1v-1.26A7 7 0 0 0 12 2z"></path>
+      </svg>
+      <span class="ldot" aria-hidden="true"></span>
+    </button>
+  </div>
   <h1 id="title">Monitorização UWB — Live</h1>
   <div class="sub">Comportamento do enxame UWB em tempo real (<code>/api/live/status</code> + <code>/api/live/uwb_monitor</code>). Só valores reportados pelo backend — sem interpolação nem reconstrução. Idades calculadas com o relógio do servidor.</div>
 
@@ -834,8 +852,85 @@ function setMode(m){
 $("tabMon").onclick=()=>setMode("mon");
 $("tabDiag").onclick=()=>setMode("diag");
 
+let ledsEnabled = true;
+let ledsGuardUntil = 0;
+function renderLedBtn(on){
+  ledsEnabled = on !== false;
+  const b = $("btnModuleLeds");
+  if(!b) return;
+  b.classList.toggle("is-on", ledsEnabled);
+  b.classList.toggle("is-off", !ledsEnabled);
+  b.setAttribute("aria-pressed", ledsEnabled ? "true" : "false");
+  b.title = ledsEnabled
+    ? "LEDs dos módulos: ligados (clique para desligar)"
+    : "LEDs dos módulos: desligados (clique para ligar)";
+}
+function getLedPeerBases(){
+  let urls = ["http://127.0.0.1:8080", "http://100.88.213.44:8080"];
+  try {
+    const raw = localStorage.getItem("swarmloc_server_ctl_v1");
+    if (raw) {
+      const arr = JSON.parse(raw);
+      if (Array.isArray(arr) && arr.length) urls = arr.map(s => s && s.url).filter(Boolean);
+    }
+  } catch (e) {}
+  const seen = new Set(), peers = [];
+  for (const u of urls) {
+    try {
+      const p = new URL(u, window.location.href);
+      if (p.host === window.location.host) continue;
+      if (!seen.has(p.origin)) { seen.add(p.origin); peers.push(p.origin); }
+    } catch (e) {}
+  }
+  return peers;
+}
+async function postLedBase(base, cmd, ms){
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), ms || 2500);
+  try {
+    const r = await fetch(base + "/api/live/command", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ command: cmd, target: "all" }),
+      signal: ctrl.signal
+    });
+    clearTimeout(t);
+    return r.ok ? await r.json() : null;
+  } catch (e) { clearTimeout(t); return null; }
+}
+$("btnModuleLeds").onclick = async () => {
+  const b = $("btnModuleLeds");
+  const nextOn = !ledsEnabled;
+  const cmd = nextOn ? "led on" : "led off";
+  ledsGuardUntil = Date.now() + 3000;
+  b.classList.add("is-busy");
+  try {
+    const peers = getLedPeerBases();
+    const [localRes, ...peerRes] = await Promise.all([
+      postLedBase("", cmd, 3000),
+      ...peers.map(u => postLedBase(u, cmd, 2500))
+    ]);
+    const okList = [localRes, ...peerRes].filter(r => r && r.status === "success");
+    if (okList.length > 0) {
+      const confirmed = (localRes && localRes.status === "success" && typeof localRes.leds_enabled === "boolean") ? localRes.leds_enabled : nextOn;
+      ledsGuardUntil = Date.now() + 1800;
+      if (lastStatus) lastStatus.leds_enabled = confirmed;
+      renderLedBtn(confirmed);
+    } else if (localRes && localRes.message) {
+      $("err").style.display = "block";
+      $("err").textContent = localRes.message;
+    }
+  } catch (e) {
+    $("err").style.display = "block";
+    $("err").textContent = "Falha ao alterar LEDs: " + e.message;
+  } finally {
+    b.classList.remove("is-busy");
+  }
+};
+
 function draw(){
   if(!lastStatus) return;
+  if(typeof lastStatus.leds_enabled === "boolean" && Date.now() >= ledsGuardUntil) renderLedBtn(lastStatus.leds_enabled);
   if(mode==="diag"){ renderDiag(lastStatus); return; }
   const curM = renderStatusBar(lastStatus, lastMon);
   renderArea1(lastStatus, lastMon, curM);

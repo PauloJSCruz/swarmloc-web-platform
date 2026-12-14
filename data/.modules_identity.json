@@ -1,0 +1,49 @@
+{
+  "COM3": {
+    "device": "COM3",
+    "node_id": "0002",
+    "role": "Slave",
+    "role_hint": "Slave (0002)",
+    "is_identified": true
+  },
+  "COM4": {
+    "device": "COM4",
+    "node_id": "0001",
+    "role": "Slave",
+    "is_identified": true
+  },
+  "COM6": {
+    "device": "COM6",
+    "node_id": "0001",
+    "role": "Slave",
+    "role_hint": "Slave (0001)",
+    "is_identified": true
+  },
+  "COM5": {
+    "device": "COM5",
+    "node_id": "0005",
+    "role": "Master",
+    "role_hint": "Master (0005)",
+    "is_identified": true
+  },
+  "COM7": {
+    "device": "COM7",
+    "node_id": "0004",
+    "role": "Master",
+    "is_identified": true
+  },
+  "COM15": {
+    "device": "COM15",
+    "node_id": "0005",
+    "role": "Slave",
+    "role_hint": "Slave (0005)",
+    "is_identified": true
+  },
+  "COM16": {
+    "device": "COM16",
+    "node_id": "0006",
+    "role": "Master",
+    "role_hint": "Slave (0006)",
+    "is_identified": true
+  }
+}
